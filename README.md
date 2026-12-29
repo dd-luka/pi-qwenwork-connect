@@ -94,6 +94,8 @@ docker restart pi-web
 
 1. **别把目录里的 `protocol: anthropic` 直接映射成 `model.api="anthropic-messages"`。** pi 对非 openai 协议会绕过插件的 `streamSimple`，改用 provider 的 `baseUrl`（网关域名）走内置实现，结果 `404 (no body)`。实测 MaaS 域 `api9.qwenwork.cn` 对 `/v1/chat/completions`、`/v1/messages`、`/v1/responses` 都返 200，所以目录统一发 `openai-completions`，想试原生协议请显式设 `QWENWORK_PROTOCOL_OVERRIDE`（**该逃生门未实测**）。
 
+2. **pi-web 的模型供应商图标不是插件能控制的东西。** pi 的 `ProviderConfig` 没有 logo 字段，pi-web 的 `PROVIDER_ICONS` 又是一张编译进静态 chunk 的常量表，认不出的 id 一律退化成方框首字母（`qwenwork` 显示成 `Q`）。想要真实图标只能改 pi-web（上游 PR），本仓库不提供改部署文件的补丁做法。
+
 ## 命令
 
 `/qwenwork`（不带参数 = status）：
@@ -115,8 +117,6 @@ docker exec pi-dev sh -lc 'cd /work/qwenwork-connect && node --experimental-stri
 ## 目录结构
 
 ```
-assets/qwenwork-256.png   千问办公官方图标（pi-web 模型页用）
-tools/pi-web-icon.sh      给 pi-web 部署补图标的脚本
 index.ts
 src/config.ts     # 站点常量与全部可调口径（环境变量覆盖）
 src/auth.ts       # 设备码 PKCE、轮询、PAT 换取、T1 续期
