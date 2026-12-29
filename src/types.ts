@@ -75,13 +75,7 @@ export interface OAuthCredentials {
 
 export interface OAuthLoginCallbacks {
   onAuth?(args: { url: string; instructions?: string }): void | Promise<void>;
-  onDeviceCode?(args: Record<string, unknown>): void | Promise<void>;
-  onPrompt?(args: { message: string; placeholder?: string; allowEmpty?: boolean }): Promise<string>;
   onProgress?(message: string): void;
-  onSelect?(args: {
-    message: string;
-    options: Array<{ id: string; label: string }>;
-  }): Promise<string | undefined>;
   signal?: AbortSignal;
 }
 
@@ -94,8 +88,6 @@ export interface OAuthConfig {
 
 export interface RefreshModelsContext {
   credential?: OAuthCredentials;
-  stored?: unknown;
-  publish?(publication: unknown): Promise<boolean>;
   allowNetwork?: boolean;
   force?: boolean;
   signal?: AbortSignal;
@@ -130,7 +122,6 @@ export interface ProviderRegistration {
 
 export interface ExtensionAPI {
   registerProvider(provider: string, config: ProviderRegistration): void;
-  unregisterProvider?(provider: string): void;
   registerCommand(
     name: string,
     options: {

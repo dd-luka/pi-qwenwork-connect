@@ -129,14 +129,6 @@ export function resolveExpiryMs(sources: unknown[], jwtExpSeconds?: number | nul
   return null;
 }
 
-/** 提前 60 秒视为过期，避开边界竞态 */
-export const EXPIRY_SAFETY_MS = 60_000;
-
-export function isExpired(expiresAtMs: number | null | undefined, now = Date.now()): boolean {
-  if (typeof expiresAtMs !== "number" || !Number.isFinite(expiresAtMs)) return false;
-  return expiresAtMs - EXPIRY_SAFETY_MS <= now;
-}
-
 /** 网关侧客户端标识（缺版本头会被网关拒绝） */
 export function gatewayHeaders(options: { token?: string; json?: boolean } = {}): Record<string, string> {
   const headers: Record<string, string> = {

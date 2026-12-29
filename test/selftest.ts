@@ -6,14 +6,16 @@
 import assert from "node:assert/strict";
 
 import { buildAuthorizeUrl, buildRefreshBody, credentialFromPoll, exchangePat, pollDeviceToken } from "../src/auth.ts";
-import { modelDisplayName, parseCatalogPayload, fetchCatalog, toProviderModels } from "../src/catalog.ts";
+import { cachedModels, modelDisplayName, parseCatalogPayload, fetchCatalog, resetCatalogCache, toProviderModels } from "../src/catalog.ts";
 import { CONFIG, PATHS } from "../src/config.ts";
 import { QwenError } from "../src/http.ts";
-import { acquireT2, clearT2Cache, invalidateT2, maasHeaders, normalizeMaasBaseUrl, t2CacheStats, turnTransportContext } from "../src/maas.ts";
+import { acquireT2, clearT2Cache, drainTurnRequestIds, invalidateT2, maasHeaders, normalizeDesktopSessionUuid, normalizeMaasBaseUrl, t2CacheStats, turnTransportContext } from "../src/maas.ts";
 import { streamQwenwork } from "../src/stream.ts";
 import { friendlyError } from "../src/stream.ts";
+import { fetchBalance, parseBalance } from "../src/balance.ts";
+import { composeBalanceStatus, fetchTurnCredits } from "../src/billing.ts";
 import type { FetchLike } from "../src/types.ts";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -197,12 +199,13 @@ test("目录解析：过滤 disable、协议统一 openai、倍率拼进名称",
   assert.equal(models[0]!.isDefault, true);
   // 目录标 anthropic，也一律按 openai-completions 交给插件的 streamSimple（网关两边都通）
   assert.equal(models[1]!.api, "openai-completions");
-  assert.equal(models[1]!.protocol, "anthropic/messages");
   assert.equal(models[1]!.reasoning, true);
   assert.equal(models[1]!.supportsImages, true);
   const provider = toProviderModels(models);
   assert.equal(provider[1]!.input.includes("image"), true);
-  assert.deepEqual(provider[0]!.cost, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+  // 倍率换算成积分单价（每百万 token，实测基准 x1 = 输入 200 / 输出 800 / 缓存读 4）；无倍率→全 0
+  assert.deepEqual(provider[0]!.cost, { input: 500, output: 2000, cacheRead: 10, cacheWrite: 500 });
+  assert.deepEqual(provider[1]!.cost, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
   assert.equal(provider[0]!.name, "Qwen Max x 2.50"); // 倍率拼进模型名，pi-web 列表才看得见
   assert.match(String(provider[0]!.label), /x 2\.50/);
   // 标准/高级 加站点前缀；倍率 0 写限免；其它模型名不动
@@ -391,34 +394,433 @@ test("首次会话提示：未登录只提示一次，已登录不提示", async
   const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = dir; // 别把标记写进真机 agent 目录
   const spoken: string[] = [];
-  let handler: ((data: unknown, ctx: unknown) => Promise<void>) | undefined;
+  const handlers: Array<(data: unknown, ctx: unknown) => Promise<void>> = [];
   activate({
     registerProvider: () => {},
     registerCommand: () => {},
     on: (_event: string, fn: (data: unknown, ctx: unknown) => Promise<void>) => {
-      handler = fn;
+      handlers.push(fn);
     },
   } as never);
-  assert.ok(handler, "没挂上 session_start");
+  assert.ok(handlers.length > 0, "没挂上 session_start");
+  const fire = async (ctx: unknown) => {
+    for (const fn of handlers) await fn(undefined, ctx);
+  };
   const makeCtx = (key: string | undefined) => ({
     hasUI: true,
     ui: { notify: (message: string) => spoken.push(message) },
     modelRegistry: { getApiKeyForProvider: async () => key },
   });
   try {
-    await handler!(undefined, makeCtx(undefined));
+    await fire(makeCtx(undefined));
     assert.equal(spoken.length, 1, "第一次进会话该提示登录");
-    await handler!(undefined, makeCtx(undefined));
+    await fire(makeCtx(undefined));
     assert.equal(spoken.length, 1, `提示只该出现一次，实际 ${spoken.length} 次`);
     assert.match(spoken[0]!, /设置 › 模型/);
-    await handler!(undefined, makeCtx("T1-logged-in"));
+    await fire(makeCtx("T1-logged-in"));
     assert.equal(spoken.length, 1, "已登录不该再提示");
-    await handler!(undefined, { ...makeCtx(undefined), hasUI: false });
+    await fire({ ...makeCtx(undefined), hasUI: false });
     assert.equal(spoken.length, 1, "无 UI 场景不该提示");
   } finally {
     if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("积分余额：parseBalance 只认 quota，结构不符返回 null", () => {
+  assert.deepEqual(parseBalance({ data: { quota: { remaining: 1034.9958, exceeded: false } } }), {
+    remaining: 1034.9958,
+    exceeded: false,
+  });
+  assert.equal(parseBalance({ data: { quota: { remaining: null, exceeded: true } } })?.exceeded, true);
+  assert.equal(parseBalance({ data: {} }), null);
+  assert.equal(parseBalance({ data: { quota: { remaining: "1035" } } })?.remaining, null);
+  assert.equal(parseBalance(null), null);
+});
+
+test("积分余额：fetchBalance 走网关 account-context，带版本头和 Bearer", async () => {
+  let seenUrl = "";
+  let seenAuth = "";
+  let seenVersion = "";
+  const fetchImpl = ((url: string, init?: RequestInit) => {
+    seenUrl = url;
+    const headers = init?.headers as Record<string, string>;
+    seenAuth = headers.Authorization ?? "";
+    seenVersion = headers["X-QwenWork-Version"] ?? "";
+    return Promise.resolve(
+      jsonResponse({ code: "ok", data: { quota: { remaining: 668.09, exceeded: false } } }),
+    );
+  }) satisfies FetchLike;
+  const balance = await fetchBalance({ token: "T1-fake", fetchImpl });
+  assert.equal(balance?.remaining, 668.09);
+  assert.equal(balance?.exceeded, false);
+  assert.ok(seenUrl.startsWith(`${CONFIG.gateway}/api/v1/adapter/user/account-context?include=`), seenUrl);
+  assert.equal(seenAuth, "Bearer T1-fake");
+  assert.equal(seenVersion, "2.9.2");
+});
+
+test("积分状态栏：当前模型不是千问办公时清空，不取密钥不联网", async () => {
+  const events: Array<[string, (d: unknown, c: unknown) => void]> = [];
+  activate({
+    registerProvider: () => {},
+    registerCommand: () => {},
+    on: (event: string, fn: (d: unknown, c: unknown) => void) => {
+      events.push([event, fn]);
+    },
+  } as never);
+  const status: Array<string | undefined> = [];
+  let keyTouched = false;
+  const ctx = {
+    model: { provider: "deepseek" },
+    ui: { setStatus: (_id: string, text?: string) => void status.push(text) },
+    modelRegistry: { getApiKeyForProvider: async () => void (keyTouched = true) },
+  };
+  for (const [event, fn] of events) if (event === "session_start" || event === "model_select") fn(undefined, ctx);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.ok(status.length >= 1, "没调 setStatus");
+  assert.ok(status.every((s) => s === undefined), `非千问办公模型该清空，实际 ${JSON.stringify(status)}`);
+  assert.equal(keyTouched, false, "不该去取密钥");
+});
+
+test("按轮账本：负数=已结算，零/正/404=未结算", async () => {
+  const cases: Array<[unknown, number | null]> = [
+    [{ code: "ok", data: { transaction_amount: "-3.215" } }, 3.215],
+    [{ code: "ok", data: { transaction_amount: -1 } }, 1],
+    [{ code: "ok", data: { transaction_amount: "0" } }, null],
+    [{ code: "ok", data: { transaction_amount: 2 } }, null],
+    [{ code: "ok", data: {} }, null],
+  ];
+  for (const [body, expected] of cases) {
+    const balance = await fetchTurnCredits({
+      token: "T1",
+      sessionUuid: "s-1",
+      turnId: "t-1",
+      fetchImpl: () => Promise.resolve(jsonResponse(body)),
+    });
+    assert.equal(balance, expected, JSON.stringify(body));
+  }
+  const missing = await fetchTurnCredits({
+    token: "T1",
+    sessionUuid: "s-1",
+    turnId: "t-1",
+    fetchImpl: () => Promise.resolve(new Response("nope", { status: 404 })),
+  });
+  assert.equal(missing, null);
+});
+
+test("状态栏文案：标签灰色，余额绿加粗、上轮黄", () => {
+  assert.equal(composeBalanceStatus(1034.9958, false, null), "千问办公积分 \u001b[1;32m1035.00\u001b[0m");
+  assert.equal(
+    composeBalanceStatus(1035, false, 3.215),
+    "千问办公积分 \u001b[1;32m1035.00\u001b[0m · 上轮 \u001b[33m-3.21\u001b[0m",
+  );
+  assert.equal(
+    composeBalanceStatus(0, true, 1),
+    "千问办公积分 \u001b[1;32m0.00\u001b[0m（已超额） · 上轮 \u001b[33m-1.00\u001b[0m",
+  );
+});
+
+test("requestId 登记：同会话累积，drain 后清空", () => {
+  const ids = [turnTransportContext("drain-me").requestId, turnTransportContext("drain-me").requestId];
+  assert.equal(drainTurnRequestIds("drain-me").length, 2);
+  assert.equal(drainTurnRequestIds("drain-me").length, 0);
+});
+
+// --- 8. 目录缓存与 T2 轮换 ---
+test("resetCatalogCache 会重新从磁盘加载目录", () => {
+  const file = join(tmpdir(), `qwenwork-disk-${process.pid}.json`);
+  const saved = process.env.QWENWORK_CACHE_FILE;
+  try {
+    writeFileSync(file, JSON.stringify({ fetchedAt: 0, payload: { catalog: [{ key: "disk-model" }] } }));
+    process.env.QWENWORK_CACHE_FILE = file;
+    resetCatalogCache();
+    assert.equal(cachedModels()[0]?.id, "disk-model");
+  } finally {
+    if (saved === undefined) delete process.env.QWENWORK_CACHE_FILE;
+    else process.env.QWENWORK_CACHE_FILE = saved;
+    resetCatalogCache();
+    rmSync(file, { force: true });
+  }
+});
+
+test("T2 轮换失败：旧令牌未过期时沿用并静默 30s，不重新 mint", async () => {
+  clearT2Cache();
+  let mint = 0;
+  let exchange = 0;
+  const fetchImpl: FetchLike = async (url, init) => {
+    if (url.endsWith("/api/desktop-sessions")) {
+      mint += 1;
+      const body = JSON.parse(String(init?.body)) as { session_id: string };
+      return jsonResponse({
+        access_token: `t2-${mint}`,
+        session_id: body.session_id,
+        base_url: "https://maas.example.com/v1",
+        ttl_ms: 10_000,
+        expires_at_ms: Date.now() + 10_000,
+      });
+    }
+    if (url.endsWith("/v1/access-tokens/exchange")) {
+      exchange += 1;
+      return new Response("busy", { status: 503 });
+    }
+    throw new Error(`unexpected url: ${url}`);
+  };
+  try {
+    const first = await acquireT2({ t1: "T1", sessionId: "rot-fail", fetchImpl });
+    const future = Date.now() + 6_000; // 进入 ttl/2 轮换窗口但还没过期
+    const second = await acquireT2({ t1: "T1", sessionId: "rot-fail", fetchImpl, now: future });
+    const third = await acquireT2({ t1: "T1", sessionId: "rot-fail", fetchImpl, now: future });
+    assert.equal(second.access, first.access, "旧令牌未过期应沿用");
+    assert.equal(third.access, first.access);
+    assert.equal(mint, 1, `不该重新 mint，实际 ${mint}`);
+    assert.equal(exchange, 1, "静默期内不该重复轮换");
+  } finally {
+    clearT2Cache();
+  }
+});
+
+test("T2 轮换成功：用旧令牌换新令牌并缓存", async () => {
+  clearT2Cache();
+  let mint = 0;
+  let exchange = 0;
+  let seenAuth = "";
+  let seenTtl: unknown;
+  const fetchImpl: FetchLike = async (url, init) => {
+    if (url.endsWith("/api/desktop-sessions")) {
+      mint += 1;
+      const body = JSON.parse(String(init?.body)) as { session_id: string };
+      return jsonResponse({
+        access_token: `t2-${mint}`,
+        session_id: body.session_id,
+        base_url: "https://maas.example.com/v1",
+        ttl_ms: 10_000,
+        expires_at_ms: Date.now() + 10_000,
+      });
+    }
+    if (url.endsWith("/v1/access-tokens/exchange")) {
+      exchange += 1;
+      seenAuth = (init?.headers as Record<string, string>).Authorization;
+      seenTtl = (JSON.parse(String(init?.body)) as { ttl_ms: unknown }).ttl_ms;
+      return jsonResponse({ access_token: "t2-rot", expires_in: 1800 });
+    }
+    throw new Error(`unexpected url: ${url}`);
+  };
+  try {
+    await acquireT2({ t1: "T1", sessionId: "rot-ok", fetchImpl });
+    const rotated = await acquireT2({ t1: "T1", sessionId: "rot-ok", fetchImpl, now: Date.now() + 6_000 });
+    assert.equal(rotated.access, "t2-rot");
+    assert.equal(seenAuth, "Bearer t2-1");
+    assert.equal(seenTtl, 10_000);
+    const cached = await acquireT2({ t1: "T1", sessionId: "rot-ok", fetchImpl, now: Date.now() + 7_000 });
+    assert.equal(cached.access, "t2-rot");
+    assert.equal(exchange, 1, "新令牌已在缓存里，不该再轮换");
+  } finally {
+    clearT2Cache();
+  }
+});
+
+// --- 9. 推理 401 重试 ---
+test("streamQwenwork：T2 401 且未吐字时重开一次并重试", async () => {
+  clearT2Cache();
+  let mint = 0;
+  let chats = 0;
+  const fetchImpl: FetchLike = async (url, init) => {
+    if (url.endsWith("/api/desktop-sessions")) {
+      mint += 1;
+      const body = JSON.parse(String(init?.body)) as { session_id: string };
+      return jsonResponse({
+        access_token: `t2-${mint}`,
+        session_id: body.session_id,
+        base_url: "https://maas.example.com/v1",
+        ttl_ms: 1_800_000,
+        expires_at_ms: Date.now() + 1_800_000,
+      });
+    }
+    if (url.endsWith("/v1/chat/completions")) {
+      chats += 1;
+      if (chats === 1) return jsonResponse({ error: { message: "401 unauthorized" } }, 401);
+      return sseResponse([
+        JSON.stringify({ id: "c1", choices: [{ index: 0, delta: { content: "重试成功" } }] }),
+        JSON.stringify({ id: "c1", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }),
+      ]);
+    }
+    throw new Error(`unexpected url: ${url}`);
+  };
+  try {
+    const stream = await streamQwenwork(
+      {
+        id: "qwen-max",
+        name: "Qwen Max",
+        provider: "qwenwork",
+        api: "openai-completions",
+        baseUrl: "unset",
+        reasoning: false,
+        input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 128000,
+        maxTokens: 8192,
+      },
+      { messages: [{ role: "user", content: "hi" }] },
+      { apiKey: "T1", sessionId: "retry-session", fetch: fetchImpl },
+    );
+    let text = "";
+    let errored: string | null = null;
+    for await (const event of stream) {
+      if (event.type === "text_delta") text += String((event as { delta?: string }).delta ?? "");
+      if (event.type === "error") errored = String((event as { error?: { errorMessage?: string } }).error?.errorMessage ?? "unknown");
+    }
+    assert.equal(errored, null, `重试不该报错：${errored}`);
+    assert.equal(text, "重试成功");
+    assert.equal(chats, 2, `应只重试一次，实际请求 ${chats} 次`);
+    assert.equal(mint, 2, "重试前应作废旧 T2 重新 mint");
+  } finally {
+    clearT2Cache();
+  }
+});
+
+// --- 10. 计费轮询时间表 ---
+test("计费轮询：429 暂停不丢 id，到点重试并更新上轮", async () => {
+  const events: Record<string, (data: unknown, ctx: unknown) => unknown> = {};
+  const timers: Array<{ at: number; fn: () => void }> = [];
+  let clock = 1_000_000;
+  const flush = async (): Promise<void> => {
+    for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  };
+  const advance = async (ms: number): Promise<void> => {
+    const target = clock + ms;
+    for (;;) {
+      await flush();
+      timers.sort((a, b) => a.at - b.at);
+      const next = timers.find((timer) => timer.at <= target);
+      if (next === undefined) break;
+      timers.splice(timers.indexOf(next), 1);
+      clock = Math.max(clock, next.at);
+      next.fn();
+    }
+    clock = target;
+    await flush();
+  };
+  const savedFetch = globalThis.fetch;
+  const status: Array<string | undefined> = [];
+  let billingCalls = 0;
+  let start = 0;
+  try {
+    activate(
+      {
+        registerProvider: () => {},
+        registerCommand: () => {},
+        on: (event: string, fn: (data: unknown, ctx: unknown) => unknown) => {
+          events[event] = fn;
+        },
+      } as never,
+      { setTimer: (fn, ms) => timers.push({ at: clock + ms, fn }), now: () => clock },
+    );
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("account-context")) {
+        return jsonResponse({ data: { quota: { remaining: 100, exceeded: false } } });
+      }
+      if (url.includes("/user/billings/")) {
+        billingCalls += 1;
+        if (billingCalls === 1) return jsonResponse({ error: "too many" }, 429);
+        if (clock < start + 90_000) return new Response("not found", { status: 404 });
+        return jsonResponse({ data: { transaction_amount: -2.5 } });
+      }
+      throw new Error(`unexpected url: ${url}`);
+    }) as typeof fetch;
+    const sessionId = "poll-session-429";
+    const desktopUuid = normalizeDesktopSessionUuid(sessionId);
+    turnTransportContext(desktopUuid);
+    const ctx = {
+      model: { provider: "qwenwork" },
+      sessionManager: { getSessionId: () => sessionId },
+      ui: { setStatus: (_id: string, text?: string) => void status.push(text) },
+      modelRegistry: { getApiKeyForProvider: async () => "T1" },
+    };
+    start = clock;
+    events.agent_settled!(undefined, ctx);
+    await advance(200_000);
+    assert.equal(billingCalls, 2, `5s 被 429 后应在 120s 再查一次，实际 ${billingCalls}`);
+    assert.ok(status.some((s) => s?.includes("上轮 \u001b[33m-2.50")), `状态栏没显示上轮：${JSON.stringify(status)}`);
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
+});
+
+test("计费轮询：只重查未结算 id，结算齐后停止", async () => {
+  const events: Record<string, (data: unknown, ctx: unknown) => unknown> = {};
+  const timers: Array<{ at: number; fn: () => void }> = [];
+  let clock = 2_000_000;
+  const flush = async (): Promise<void> => {
+    for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  };
+  const advance = async (ms: number): Promise<void> => {
+    const target = clock + ms;
+    for (;;) {
+      await flush();
+      timers.sort((a, b) => a.at - b.at);
+      const next = timers.find((timer) => timer.at <= target);
+      if (next === undefined) break;
+      timers.splice(timers.indexOf(next), 1);
+      clock = Math.max(clock, next.at);
+      next.fn();
+    }
+    clock = target;
+    await flush();
+  };
+  const savedFetch = globalThis.fetch;
+  const status: Array<string | undefined> = [];
+  const seen = new Map<string, number>();
+  let start = 0;
+  try {
+    activate(
+      {
+        registerProvider: () => {},
+        registerCommand: () => {},
+        on: (event: string, fn: (data: unknown, ctx: unknown) => unknown) => {
+          events[event] = fn;
+        },
+      } as never,
+      { setTimer: (fn, ms) => timers.push({ at: clock + ms, fn }), now: () => clock },
+    );
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("account-context")) {
+        return jsonResponse({ data: { quota: { remaining: 100, exceeded: false } } });
+      }
+      if (url.includes("/user/billings/")) {
+        const turnId = url.split("/turns/")[1]!.split("/")[0]!;
+        seen.set(turnId, (seen.get(turnId) ?? 0) + 1);
+        const index = [...seen.keys()].indexOf(turnId);
+        if (index === 1 && clock < start + 30_000) return new Response("not found", { status: 404 });
+        return jsonResponse({ data: { transaction_amount: index === 0 ? -1 : -2 } });
+      }
+      throw new Error(`unexpected url: ${url}`);
+    }) as typeof fetch;
+    // 按请求到达顺序区分两个 id：第一个 5s 即结算，第二个 30s 后才结算
+    const sessionId = "poll-session-two";
+    const desktopUuid = normalizeDesktopSessionUuid(sessionId);
+    turnTransportContext(desktopUuid);
+    turnTransportContext(desktopUuid);
+    const ctx = {
+      model: { provider: "qwenwork" },
+      sessionManager: { getSessionId: () => sessionId },
+      ui: { setStatus: (_id: string, text?: string) => void status.push(text) },
+      modelRegistry: { getApiKeyForProvider: async () => "T1" },
+    };
+    start = clock;
+    events.agent_settled!(undefined, ctx);
+    await advance(5_000);
+    assert.equal(status.at(-1)?.includes("上轮 \u001b[33m-1.00"), true, `5s 应先显示已结算部分：${JSON.stringify(status)}`);
+    await advance(25_000);
+    assert.equal(status.at(-1)?.includes("上轮 \u001b[33m-3.00"), true, `30s 应显示合计：${JSON.stringify(status)}`);
+    const callsAt30 = [...seen.values()].reduce((a, b) => a + b, 0);
+    await advance(200_000);
+    const callsAfter = [...seen.values()].reduce((a, b) => a + b, 0);
+    assert.equal(callsAfter, callsAt30, "全部结算后不应再查");
+  } finally {
+    globalThis.fetch = savedFetch;
   }
 });
 

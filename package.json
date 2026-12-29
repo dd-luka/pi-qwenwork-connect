@@ -1,6 +1,6 @@
 {
   "name": "pi-qwenwork-connect",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "pi 扩展：把千问办公（QwenWork 国内站）桌面会话 + MaaS 网关接入 pi / pi-web 作为模型来源",
   "keywords": [
     "pi-package",
@@ -25,8 +25,7 @@
     "index.ts",
     "src",
     "README.md",
-    "LICENSE",
-    "docs"
+    "LICENSE"
   ],
   "scripts": {
     "test": "node --experimental-strip-types --disable-warning=ExperimentalWarning test/selftest.ts"

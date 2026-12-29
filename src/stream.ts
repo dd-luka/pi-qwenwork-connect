@@ -9,7 +9,7 @@ import { CONFIG, log } from "./config.ts";
 import { apiForModel } from "./catalog.ts";
 import { redact } from "./http.ts";
 import { acquireT2, invalidateT2, maasHeaders, turnTransportContext } from "./maas.ts";
-import { createAssistantMessageEventStream, errorStream, streamFor, supportsApi } from "./pi-ai.ts";
+import { createAssistantMessageEventStream, errorStream, pushErrorEvent, streamFor, supportsApi } from "./pi-ai.ts";
 import type {
   AssistantEventStream,
   PiModel,
@@ -47,31 +47,6 @@ function errorTextOf(event: Record<string, unknown>): string {
   return typeof error?.errorMessage === "string"
     ? error.errorMessage
     : redact(JSON.stringify(event), 300);
-}
-
-function pushError(stream: AssistantEventStream, model: PiModel, api: string, message: string): void {
-  stream.push({
-    type: "error",
-    reason: "error",
-    error: {
-      role: "assistant",
-      content: [],
-      api,
-      provider: model.provider ?? "qwenwork",
-      model: model.id,
-      usage: {
-        input: 0,
-        output: 0,
-        cacheRead: 0,
-        cacheWrite: 0,
-        totalTokens: 0,
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-      },
-      stopReason: "error",
-      errorMessage: message,
-      timestamp: Date.now(),
-    },
-  });
 }
 
 export async function streamQwenwork(
@@ -112,10 +87,10 @@ export async function streamQwenwork(
 
   const outer = createAssistantMessageEventStream();
   const pump = async (): Promise<void> => {
-    try {
-      let emittedContent = false;
+    let emittedContent = false;
+    // 转发事件并把网关错误换成中文提示；返回被扣下的鉴权失败文本（若有）
+    const pipe = async (inner: AssistantEventStream): Promise<string | null> => {
       let authFailure: string | null = null;
-      const inner = await run(false);
       for await (const event of inner) {
         if (event.type === "text_start" || event.type === "toolcall_start") emittedContent = true;
         if (event.type === "error") {
@@ -129,20 +104,24 @@ export async function streamQwenwork(
         }
         outer.push(event);
       }
+      return authFailure;
+    };
+    try {
+      const authFailure = await pipe(await run(false));
       // T2 被拒且尚未吐出内容：作废这条 T2 重开一次；已经吐出内容则只报错，不重复回答
       if (authFailure !== null) {
         if (!emittedContent) {
           invalidateT2(options.sessionId);
           log("T2 被拒，重开会话重试一次", redact(authFailure, 120));
-          const retried = await run(true);
-          for await (const event of retried) outer.push(event);
+          const retryAuthFailure = await pipe(await run(true));
+          if (retryAuthFailure !== null) pushErrorEvent(outer, model, api, friendlyError(retryAuthFailure));
         } else {
-          pushError(outer, model, api, friendlyError(authFailure));
+          pushErrorEvent(outer, model, api, friendlyError(authFailure));
         }
       }
       outer.end();
     } catch (error) {
-      pushError(outer, model, api, friendlyError(error instanceof Error ? error.message : String(error)));
+      pushErrorEvent(outer, model, api, friendlyError(error instanceof Error ? error.message : String(error)));
       outer.end();
     }
   };

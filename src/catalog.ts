@@ -5,26 +5,22 @@
  */
 
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
-import { CONFIG, DEFAULT_CONTEXT_WINDOW, FALLBACK_MAX_OUTPUT_TOKENS, PATHS, PROTOCOL_TO_API, SITE } from "./config.ts";
-import { QwenError, asNonEmptyString, gatewayHeaders, isRecord, redact } from "./http.ts";
+import { CONFIG, DEFAULT_CONTEXT_WINDOW, FALLBACK_MAX_OUTPUT_TOKENS, PATHS, SITE, agentDir } from "./config.ts";
+import { QwenError, asNonEmptyString, gatewayHeaders, isRecord, redact, requestJson } from "./http.ts";
 import type { FetchLike, ProviderModelConfig } from "./types.ts";
 
 export interface CatalogModel {
   id: string;
   name: string;
-  protocol: string;
   api: string;
   reasoning: boolean;
   supportsImages: boolean;
   contextWindow: number;
-  availableContextWindows: number[];
   maxTokens: number;
   billingRate: number | null;
   isDefault: boolean;
-  tags: string[];
 }
 
 export interface CatalogSnapshot {
@@ -44,15 +40,6 @@ function localizedText(value: unknown): string | null {
   return asNonEmptyString(value.zh) ?? asNonEmptyString(value.en) ?? null;
 }
 
-function pickFormat(raw: Record<string, unknown>): string {
-  return (
-    asNonEmptyString(raw.protocol) ??
-    asNonEmptyString(raw.default_protocol ?? raw.defaultProtocol) ??
-    asNonEmptyString(raw.format) ??
-    "openai/chat-completions"
-  );
-}
-
 function parseProtocolOverride(): Record<string, string> {
   const result: Record<string, string> = {};
   for (const pair of (CONFIG.protocolOverride ?? "").split(",")) {
@@ -62,33 +49,10 @@ function parseProtocolOverride(): Record<string, string> {
   return result;
 }
 
-function resolveContextWindow(raw: Record<string, unknown>): {
-  contextWindow: number;
-  available: number[];
-} {
+function resolveContextWindow(raw: Record<string, unknown>): number {
   const config = isRecord(raw.context_config ?? raw.contextConfig)
     ? (raw.context_config ?? raw.contextConfig)
     : {};
-  const available = new Set<number>();
-  const candidates = [
-    raw.available_context_windows,
-    raw.availableContextWindows,
-    config.available_context_windows,
-    config.availableContextWindows,
-    config.options,
-    config.values,
-  ];
-  for (const candidate of candidates) {
-    const list = Array.isArray(candidate)
-      ? candidate
-      : isRecord(candidate)
-        ? Object.values(candidate)
-        : [];
-    for (const item of list) {
-      const tokens = positiveInt(isRecord(item) ? (item.token_count ?? item.tokenCount) : item);
-      if (tokens !== undefined) available.add(tokens);
-    }
-  }
   const tiers = Array.isArray(config.tiers) ? config.tiers.filter(isRecord) : [];
   const defaultWin =
     positiveInt(raw.default_context_window ?? raw.defaultContextWindow) ??
@@ -96,9 +60,7 @@ function resolveContextWindow(raw: Record<string, unknown>): {
     tiers.find((tier) => tier.is_default === true || tier.isDefault === true)?.token_count ??
     tiers[0]?.token_count;
   const maxInput = positiveInt(raw.max_input_tokens ?? raw.maxInputTokens);
-  const contextWindow = positiveInt(defaultWin) ?? maxInput ?? DEFAULT_CONTEXT_WINDOW;
-  available.add(contextWindow);
-  return { contextWindow, available: [...available].sort((a, b) => a - b) };
+  return positiveInt(defaultWin) ?? maxInput ?? DEFAULT_CONTEXT_WINDOW;
 }
 
 export function parseCatalogPayload(payload: unknown): CatalogModel[] {
@@ -127,13 +89,12 @@ export function parseCatalogPayload(payload: unknown): CatalogModel[] {
 
     const i18n = isRecord(item.i18n) ? item.i18n : null;
     const forced = overrides[id];
-    const protocol = forced !== undefined ? protocolIdFromApi(forced) : pickFormat(item);
     // 默认一律 openai-completions：网关对目录里所有模型都提供 /v1/chat/completions
     // （2026-12-29 实测，含目录标 anthropic 的 qwen4-max / minimax-m4 / minimax-m3.1-flash）。
     // 模型 api 标成非 openai 时 pi 会绕过插件的 streamSimple、拿 provider 的 baseUrl 走内置实现，
     // 直接 404。确实要原生协议的个别模型用 QWENWORK_PROTOCOL_OVERRIDE=id=anthropic-messages 指定。
     const api = forced ?? "openai-completions";
-    const { contextWindow, available } = resolveContextWindow(item);
+    const contextWindow = resolveContextWindow(item);
     const thinkingConfig = isRecord(item.thinking_config ?? item.thinkingConfig)
       ? (item.thinking_config ?? item.thinkingConfig)
       : {};
@@ -144,17 +105,14 @@ export function parseCatalogPayload(payload: unknown): CatalogModel[] {
         localizedText(i18n?.display_name) ??
         asNonEmptyString(item.display_name ?? item.displayName) ??
         id,
-      protocol,
       api,
       reasoning: item.is_reasoning === true || item.isReasoning === true || thinkingConfig.enabled === true,
       supportsImages: item.is_vl === true || item.isVl === true,
       contextWindow,
-      availableContextWindows: available,
       maxTokens:
         positiveInt(item.max_output_tokens ?? item.maxOutputTokens) ?? FALLBACK_MAX_OUTPUT_TOKENS,
       billingRate: nonNegative(item.price_factor ?? item.priceFactor) ?? null,
       isDefault: item.is_default === true || item.isDefault === true,
-      tags: Array.isArray(item.tags) ? item.tags.filter((tag): tag is string => typeof tag === "string") : [],
     });
   }
 
@@ -162,11 +120,6 @@ export function parseCatalogPayload(payload: unknown): CatalogModel[] {
     throw new QwenError("schema_invalid", "模型目录里没有可用模型（可能全部被 disable）。");
   }
   return models;
-}
-
-function protocolIdFromApi(api: string): string {
-  const entry = Object.entries(PROTOCOL_TO_API).find(([, value]) => value === api);
-  return entry?.[0] ?? api;
 }
 
 /** 网关给这两档起的名字太通用（标准/高级），加站点前缀才认得出是谁家的 */
@@ -182,21 +135,26 @@ export function modelDisplayName(model: Pick<CatalogModel, "name" | "billingRate
 }
 
 export function toProviderModels(models: CatalogModel[]): ProviderModelConfig[] {
-  return models.map((model, index) => ({
-    id: model.id,
-    name: modelDisplayName(model),
-    api: model.api,
-    type: "chat",
-    input: model.supportsImages ? (["text", "image"] as const).slice() : (["text"] as const).slice(),
-    reasoning: model.reasoning,
-    // MaaS 按积分计费（price_factor），没有 per-token 美元价，成本一律记 0，倍率已拼进 name
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: model.contextWindow,
-    maxTokens: model.maxTokens,
-    rank: model.isDefault ? 0 : index + 1,
-    label: modelDisplayName(model),
-    compat: { supportsStore: false, supportsDeveloperMessage: false },
-  }));
+  return models.map((model, index) => {
+    // MaaS 按积分计费：model.cost 单位是积分/百万 token（pi 按此算 usage.cost.total），
+    // 基准倍率 x1.00 = 输入 200 / 输出 800 / 缓存读 4（实测 deepseek-flash 31 条账本）。
+    // shortcut: cacheWrite 无实测样本按输入价计，拿到带 cacheWrite 的账本后校准
+    const rate = model.billingRate ?? 0;
+    return {
+      id: model.id,
+      name: modelDisplayName(model),
+      api: model.api,
+      type: "chat" as const,
+      input: model.supportsImages ? (["text", "image"] as const).slice() : (["text"] as const).slice(),
+      reasoning: model.reasoning,
+      cost: { input: rate * 200, output: rate * 800, cacheRead: rate * 4, cacheWrite: rate * 200 },
+      contextWindow: model.contextWindow,
+      maxTokens: model.maxTokens,
+      rank: model.isDefault ? 0 : index + 1,
+      label: modelDisplayName(model),
+      compat: { supportsStore: false, supportsDeveloperMessage: false },
+    };
+  });
 }
 
 let snapshot: CatalogSnapshot | null = null;
@@ -207,10 +165,7 @@ let snapshot: CatalogSnapshot | null = null;
  * QWENWORK_CACHE_FILE 让自检与假网关写到临时文件，别污染真机缓存；路径每次现读，测试里改 env 也生效。
  */
 function cacheFile(): string {
-  return (
-    process.env.QWENWORK_CACHE_FILE?.trim() ||
-    join(process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent"), "qwenwork-catalog.json")
-  );
+  return process.env.QWENWORK_CACHE_FILE?.trim() || join(agentDir(), "qwenwork-catalog.json");
 }
 let diskChecked = false;
 
@@ -257,29 +212,13 @@ export async function fetchCatalog(params: {
   ) {
     return { ...snapshot, source: "cache" };
   }
-  const response = await (params.fetchImpl ?? fetch)(`${CONFIG.gateway}${PATHS.chatModes}`, {
-    headers: gatewayHeaders({ token: params.token }),
-    signal: params.signal,
-  }).catch((error: unknown) => {
-    throw new QwenError("network", `模型目录请求网络失败：${redact(error, 200)}`, {
-      retryable: true,
-      cause: error,
-    });
-  });
-  const text = await response.text();
-  if (!response.ok) {
-    throw new QwenError(
-      response.status === 401 || response.status === 403 ? "refresh_rejected" : "schema_invalid",
-      `模型目录 HTTP ${response.status}：${redact(text)}`,
-      { status: response.status, t1Invalid: response.status === 401 },
-    );
-  }
-  let payload: unknown;
-  try {
-    payload = JSON.parse(text);
-  } catch (error) {
-    throw new QwenError("schema_invalid", `模型目录不是合法 JSON：${redact(text, 160)}`, { cause: error });
-  }
+  const result = await requestJson<unknown>(
+    "模型目录",
+    `${CONFIG.gateway}${PATHS.chatModes}`,
+    { headers: gatewayHeaders({ token: params.token }) },
+    { fetchImpl: params.fetchImpl, signal: params.signal },
+  );
+  const payload = result.data;
   const models = parseCatalogPayload(payload);
   snapshot = { models, fetchedAt: now, source: "network" };
   // 注入 fetchImpl 的是自检/探针，别把假目录写进真机缓存
@@ -301,4 +240,5 @@ export function cachedModels(): CatalogModel[] {
 
 export function resetCatalogCache(): void {
   snapshot = null;
+  diskChecked = false;
 }

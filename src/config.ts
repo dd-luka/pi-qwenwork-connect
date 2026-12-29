@@ -3,15 +3,25 @@
  * （pi-web 里通过 compose 的 environment 传入）。
  */
 
+import { homedir } from "node:os";
+import { join } from "node:path";
+
 export const PROVIDER_ID = "qwenwork";
+
+/** pi 的 agent 目录，解析口径跟 pi 一致（PI_CODING_AGENT_DIR 优先） */
+export function agentDir(): string {
+  const override = process.env.PI_CODING_AGENT_DIR?.trim();
+  return override || join(homedir(), ".pi", "agent");
+}
 
 /** 千问办公国内站（不做国际站） */
 export const SITE = {
-  id: "cn",
   label: "千问办公",
   /** 倍率为 0 的档位显示成这个，而不是 x 0.00 */
   freeLabel: "限免",
   gateway: "https://gateway.qwenwork.cn",
+  /** 账本/积分等 web-parity 接口在站点域名，不在网关 */
+  origin: "https://qwenwork.cn",
   clientId: "e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb",
   redirectUri: "qwenwork-cn://",
   appVersion: "2.9.2",
@@ -29,19 +39,12 @@ export const PATHS = {
   chatModes: "/api/desktop/chat-modes",
   desktopSessions: "/api/desktop-sessions",
   accessTokenExchange: "/v1/access-tokens/exchange",
+  accountContext: "/api/v1/adapter/user/account-context?include=user,plan,quota,page,data_sharing",
 } as const;
 
 export const DEFAULT_CONTEXT_WINDOW = 1_000_000;
 /** 目录没给 max_output_tokens 时的兜底上限（网关硬上限 393216，别顶到） */
 export const FALLBACK_MAX_OUTPUT_TOKENS = 32_768;
-
-/** chat-modes 的 format → pi-ai api；未知 format 一律回落 openai-completions */
-export const PROTOCOL_TO_API: Record<string, string> = {
-  "openai/chat-completions": "openai-completions",
-  "openai/responses": "openai-responses",
-  "anthropic/messages": "anthropic-messages",
-  gemini: "google-generative-ai",
-};
 
 function env(name: string): string | undefined {
   const value = process.env[name]?.trim();
@@ -86,8 +89,6 @@ export const CONFIG = {
   loginPollIntervalMs: envInt("QWENWORK_LOGIN_POLL_MS", 2_000),
   /** 模型目录缓存时长 */
   catalogTtlMs: envInt("QWENWORK_CATALOG_TTL_MS", 300_000),
-  /** F11 标题同步：无可信上报端点，默认关；置 1 只做日志观测，不发请求 */
-  titleSync: env("QWENWORK_TITLE_SYNC") === "1",
   /** 脱敏诊断信息写 stderr（pi-web 容器日志可见） */
   debug: env("QWENWORK_DEBUG") === "1",
 } as const;

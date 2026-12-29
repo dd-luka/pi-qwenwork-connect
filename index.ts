@@ -8,11 +8,13 @@
 import { cachedModels, fetchCatalog, resetCatalogCache, toProviderModels } from "./src/catalog.ts";
 import { CONFIG, PROVIDER_ID, log } from "./src/config.ts";
 import { QwenError, redact } from "./src/http.ts";
-import { acquireT2, clearT2Cache, t2CacheStats } from "./src/maas.ts";
+import { acquireT2, clearT2Cache, drainTurnRequestIds, normalizeDesktopSessionUuid, t2CacheStats } from "./src/maas.ts";
 import { exchangePat, loginWithDeviceCode, refreshT1 } from "./src/auth.ts";
 import { hintFirstRun } from "./src/first-run.ts";
+import { fetchBalance } from "./src/balance.ts";
+import { TURN_POLL_OFFSETS_MS, composeBalanceStatus, fetchTurnCredits } from "./src/billing.ts";
 import { streamQwenwork } from "./src/stream.ts";
-import type { ExtensionAPI } from "./src/types.ts";
+import type { ExtensionAPI, ExtensionContext } from "./src/types.ts";
 
 async function readT1(ctx: { modelRegistry?: unknown }): Promise<string> {
   const registry = ctx.modelRegistry as { getApiKeyForProvider?(p: string): Promise<string | undefined> };
@@ -36,7 +38,19 @@ const say = (ctx: unknown, text: string): void => {
 const describeError = (error: unknown): string =>
   error instanceof QwenError ? `${error.code}: ${error.message}` : redact(String(error), 300);
 
-export default function activate(pi: ExtensionAPI): void {
+export interface ActivateDeps {
+  /** 测试注入：默认 setTimeout(...).unref() */
+  setTimer?(fn: () => void, ms: number): void;
+  now?(): number;
+}
+
+export default function activate(pi: ExtensionAPI, deps: ActivateDeps = {}): void {
+  const now = deps.now ?? Date.now;
+  const setTimer =
+    deps.setTimer ??
+    ((fn: () => void, ms: number) => {
+      setTimeout(fn, ms).unref();
+    });
   const initialModels = toProviderModels(cachedModels());
   log("registerProvider", PROVIDER_ID, `models=${initialModels.length}`, `gateway=${CONFIG.gateway}`);
   pi.registerProvider(PROVIDER_ID, {
@@ -54,7 +68,7 @@ export default function activate(pi: ExtensionAPI): void {
           return await exchangePat({ personalToken: CONFIG.personalAccessToken, signal: callbacks.signal });
         }
         const credential = await loginWithDeviceCode(callbacks);
-        await fetchCatalog({ token: credential.access, signal: callbacks.signal }).catch((error: unknown) =>
+        await fetchCatalog({ token: credential.access, force: true, signal: callbacks.signal }).catch((error: unknown) =>
           log("目录预热失败，稍后 /qwenwork refresh", describeError(error)),
         );
         return credential;
@@ -124,9 +138,11 @@ export default function activate(pi: ExtensionAPI): void {
           return;
         }
         const stats = t2CacheStats();
+        const balance = await fetchBalance({ token: t1 }).catch(() => null);
         say(
           ctx,
-          `已登录 · ${cachedModels().length} 个模型 · 缓存 T2 ${stats.sessions} 条 · 网关 ${CONFIG.gateway}`,
+          `已登录 · ${cachedModels().length} 个模型 · 缓存 T2 ${stats.sessions} 条 · 网关 ${CONFIG.gateway}` +
+            (balance?.remaining !== null && balance !== null ? ` · 积分余额 ${balance.remaining?.toFixed(2)}` : ""),
         );
       } catch (error) {
         say(ctx, describeError(error));
@@ -135,4 +151,119 @@ export default function activate(pi: ExtensionAPI): void {
   });
 
   hintFirstRun(pi, { notify: say });
+
+  // 积分状态栏（仅当前模型属千问办公组时显示）：余额走 account-context；
+  // 上轮真实消耗走按轮账本 details，按时间表有界重试直到结算齐或到上限，
+  // 401/403/429 暂停该会话 60s（对齐 DSH 防限流口径）。
+  const balanceState = new Map<string, { remaining: number; exceeded: boolean; turnCredits: number | null }>();
+  const billingPausedUntil = new Map<string, number>();
+  const prune = <T>(map: Map<string, T>): void => {
+    while (map.size > CONFIG.maxCachedSessions) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  };
+  const sessionIdOf = (ctx: ExtensionContext): string =>
+    (ctx.sessionManager as { getSessionId?(): string } | undefined)?.getSessionId?.() ?? "default";
+  const putBalance = (ctx: ExtensionContext, text?: string): void => {
+    const setStatus = ctx.ui?.setStatus as ((id: string, text?: string) => void) | undefined;
+    if (typeof setStatus === "function") setStatus("qwenwork-balance", text);
+  };
+  const renderBalance = (ctx: ExtensionContext, sid: string): void => {
+    const st = balanceState.get(sid);
+    putBalance(ctx, st === undefined ? undefined : composeBalanceStatus(st.remaining, st.exceeded, st.turnCredits));
+  };
+  const refreshBalance = (ctx: ExtensionContext): void => {
+    const sid = sessionIdOf(ctx);
+    if ((ctx.model as { provider?: string } | undefined)?.provider !== PROVIDER_ID) {
+      balanceState.delete(sid);
+      return putBalance(ctx);
+    }
+    readT1(ctx)
+      .then((token) => fetchBalance({ token }))
+      .then((balance) => {
+        if (balance === null || balance.remaining === null) balanceState.delete(sid);
+        else {
+          balanceState.set(sid, {
+            remaining: balance.remaining,
+            exceeded: balance.exceeded,
+            turnCredits: balanceState.get(sid)?.turnCredits ?? null,
+          });
+          prune(balanceState);
+        }
+        renderBalance(ctx, sid);
+      })
+      .catch((error) => {
+        log("balance", describeError(error));
+        balanceState.delete(sid);
+        putBalance(ctx);
+      });
+  };
+  const watchTurnCredits = (ctx: ExtensionContext, sid: string, settledAt: number): void => {
+    const desktopUuid = normalizeDesktopSessionUuid(sid);
+    const ids = drainTurnRequestIds(desktopUuid);
+    if (ids.length === 0) return;
+    const state = balanceState.get(sid);
+    if (state !== undefined) state.turnCredits = null; // 「上轮」已变成这一次，旧数字作废
+    readT1(ctx)
+      .then((token) => {
+        const settled = new Map<string, number>();
+        let pending = ids;
+        let attempt = 0;
+        const runRound = async (): Promise<void> => {
+          // 暂停中跳过这一轮，但保留 id，下个时间点再试；全部结算即提前结束
+          if (now() >= (billingPausedUntil.get(sid) ?? 0)) {
+            const results: PromiseSettledResult<{ id: string; credits: number | null }>[] = [];
+            // 限制并发，避免长轮次一次打出几十个账单请求触发限流
+            for (let i = 0; i < pending.length; i += 4) {
+              const batch = pending.slice(i, i + 4);
+              results.push(
+                ...(await Promise.allSettled(
+                  batch.map(async (id) => ({
+                    id,
+                    credits: await fetchTurnCredits({ token, sessionUuid: desktopUuid, turnId: id }),
+                  })),
+                )),
+              );
+            }
+            let rateLimited = false;
+            for (const result of results) {
+              if (result.status === "fulfilled") {
+                if (result.value.credits !== null) settled.set(result.value.id, result.value.credits);
+              } else {
+                log("billing", describeError(result.reason));
+                const status = result.reason instanceof QwenError ? result.reason.status : undefined;
+                if (status === 401 || status === 403 || status === 429) rateLimited = true;
+              }
+            }
+            if (rateLimited) {
+              billingPausedUntil.set(sid, now() + 60_000);
+              prune(billingPausedUntil);
+            }
+            pending = pending.filter((id) => !settled.has(id));
+            const st = balanceState.get(sid);
+            if (settled.size > 0 && st !== undefined) {
+              st.turnCredits = [...settled.values()].reduce((a, b) => a + b, 0);
+              renderBalance(ctx, sid);
+            }
+          }
+          attempt += 1;
+          if (pending.length === 0 || attempt >= TURN_POLL_OFFSETS_MS.length) return;
+          const delay = Math.max(0, settledAt + TURN_POLL_OFFSETS_MS[attempt]! - now());
+          setTimer(() => void runRound(), delay);
+        };
+        setTimer(() => void runRound(), Math.max(0, settledAt + TURN_POLL_OFFSETS_MS[0]! - now()));
+      })
+      .catch((error) => log("billing", describeError(error)));
+  };
+  pi.on?.("session_start", (_data: unknown, ctx: ExtensionContext) => refreshBalance(ctx));
+  pi.on?.("model_select", (_data: unknown, ctx: ExtensionContext) => refreshBalance(ctx));
+  pi.on?.("agent_settled", (_data: unknown, ctx: ExtensionContext) => {
+    if ((ctx.model as { provider?: string } | undefined)?.provider !== PROVIDER_ID) return;
+    const sid = sessionIdOf(ctx);
+    const settledAt = now();
+    setTimer(() => refreshBalance(ctx), 5_000);
+    watchTurnCredits(ctx, sid, settledAt);
+  });
 }

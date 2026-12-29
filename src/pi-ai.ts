@@ -1,8 +1,8 @@
 /**
  * pi-ai compat 边界（本插件唯一依赖的 pi 内部模块）。
  *
- * compat 入口在 pi-ai 中标注「ModelManager 迁移后删除」，所以对外只暴露三个函数：
- * streamFor() / errorStream() / EMPTY_USAGE。真到删除那天，把下面 4 行 import 换成
+ * compat 入口在 pi-ai 中标注「ModelManager 迁移后删除」，所以对外只暴露：
+ * streamFor() / errorStream() / pushErrorEvent()。真到删除那天，把下面 4 行 import 换成
  * `@earendil-works/pi-ai/api/openai-completions.lazy` 等直接路径即可，其余代码不动。
  */
 
@@ -47,14 +47,38 @@ export function streamFor(api: string): BuiltinStreamSimple {
   return factory().streamSimple;
 }
 
-export const EMPTY_USAGE = {
+const emptyUsage = () => ({
   input: 0,
   output: 0,
   cacheRead: 0,
   cacheWrite: 0,
   totalTokens: 0,
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-};
+});
+
+/** 统一构造 pi 的 error 事件，避免两处字段格式分叉 */
+export function pushErrorEvent(
+  stream: AssistantEventStream,
+  model: PiModel,
+  api: string,
+  message: string,
+): void {
+  stream.push({
+    type: "error",
+    reason: "error",
+    error: {
+      role: "assistant",
+      content: [],
+      api,
+      provider: model.provider ?? "qwenwork",
+      model: model.id,
+      usage: emptyUsage(),
+      stopReason: "error",
+      errorMessage: message,
+      timestamp: Date.now(),
+    },
+  });
+}
 
 /**
  * pi 期望 streamSimple 返回事件流；失败也要以 error 事件收尾，
@@ -62,21 +86,7 @@ export const EMPTY_USAGE = {
  */
 export function errorStream(model: PiModel, message: string): AssistantEventStream {
   const stream = createAssistantMessageEventStream() as unknown as AssistantEventStream;
-  stream.push({
-    type: "error",
-    reason: "error",
-    error: {
-      role: "assistant",
-      content: [],
-      api: model.api,
-      provider: model.provider ?? "qwenwork",
-      model: model.id,
-      usage: { ...EMPTY_USAGE },
-      stopReason: "error",
-      errorMessage: message,
-      timestamp: Date.now(),
-    },
-  });
+  pushErrorEvent(stream, model, model.api, message);
   stream.end();
   return stream;
 }

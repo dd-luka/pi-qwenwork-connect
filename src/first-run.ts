@@ -7,9 +7,8 @@
  */
 
 import { mkdirSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
-import { PROVIDER_ID, log } from "./config.ts";
+import { PROVIDER_ID, agentDir, log } from "./config.ts";
 import type { ExtensionAPI, ExtensionContext } from "./types.ts";
 
 const MARKER_FILE = "qwenwork-connect-first-run.json";
@@ -17,12 +16,6 @@ const MARKER_FILE = "qwenwork-connect-first-run.json";
 export const HINT_TEXT =
   "千问办公还没登录：设置 › 模型 → 千问办公 → 登录（终端里执行 /login qwenwork）。" +
   "容器里要把授权链接复制到本机浏览器打开；登录成功后「标准」这一档会自动可用，更多档位到设置 › 模型 里勾选。";
-
-/** pi 的 agent 目录，解析口径跟 pi 一致（PI_CODING_AGENT_DIR 优先） */
-export function agentDir(): string {
-  const override = process.env.PI_CODING_AGENT_DIR?.trim();
-  return override || join(homedir(), ".pi", "agent");
-}
 
 export interface FirstRunDeps {
   notify(ctx: unknown, text: string): void;

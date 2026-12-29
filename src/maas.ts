@@ -34,7 +34,6 @@ export interface T2Credential {
   expiresAtMs: number | null;
   ttlMs: number | null;
   credentialId: string;
-  mintedAt: number;
 }
 
 interface CacheEntry {
@@ -144,7 +143,6 @@ async function mintT2(params: {
     expiresAtMs: resolveExpiryMs([root]),
     ttlMs,
     credentialId: credentialIdOf(access),
-    mintedAt: Date.now(),
   };
 }
 
@@ -210,7 +208,12 @@ export async function acquireT2(params: {
 
   const force = params.refresh === true;
   const existing = force ? undefined : cache.get(desktopUuid);
-  if (existing !== undefined && isUsable(existing, params.now)) return existing.credential;
+  if (existing !== undefined && isUsable(existing, params.now)) {
+    // 命中时挪到队尾，保持 LRU 顺序，别让活跃会话被新会话挤掉
+    cache.delete(desktopUuid);
+    cache.set(desktopUuid, existing);
+    return existing.credential;
+  }
 
   const inFlight = force ? undefined : flights.get(desktopUuid);
   if (inFlight !== undefined) return inFlight;
@@ -231,9 +234,12 @@ export async function acquireT2(params: {
         if (error instanceof QwenError && error.code === "mint_failed") {
           cache.delete(desktopUuid);
         } else {
-          // 轮换临时故障：沿用旧令牌并静默 30 秒，别把请求打死
+          // 轮换临时故障：旧令牌还没真过期就沿用并静默 30 秒，别把请求打死
+          const stillValid =
+            existing.credential.expiresAtMs === null ||
+            existing.credential.expiresAtMs > (params.now ?? Date.now());
           cache.set(desktopUuid, { credential: existing.credential, retryAfterMs: Date.now() + 30_000 });
-          if (isUsable({ credential: existing.credential }, params.now)) return existing.credential;
+          if (stillValid) return existing.credential;
         }
       }
     }
@@ -274,6 +280,17 @@ export function t2CacheStats(): { sessions: number; identity: string | null } {
 
 let requestCounter = 0;
 
+/** 本轮（agent run）发过的 x-mm-client-request-id，账本按它精确归因；会话级有界缓存 */
+const turnRequestIds = new Map<string, Set<string>>();
+
+/** 取走并清空：agent_settled 后查账用，避免重复计入上一轮 */
+export function drainTurnRequestIds(sessionUuid: string): string[] {
+  const ids = turnRequestIds.get(sessionUuid);
+  turnRequestIds.delete(sessionUuid);
+  return ids ? [...ids] : [];
+}
+
+
 /** 同一轮请求复用一组关联 id（服务端排障用）；形状按桌面端 */
 export function turnTransportContext(sessionId: string): {
   requestId: string;
@@ -289,8 +306,17 @@ export function turnTransportContext(sessionId: string): {
     const joined = chars.join("");
     return `${joined.slice(0, 8)}-${joined.slice(8, 12)}-${joined.slice(12, 16)}-${joined.slice(16, 20)}-${joined.slice(20, 32)}`;
   };
+  const requestId = uuid(hex.slice(0, 32), "4");
+  let seen = turnRequestIds.get(sessionId);
+  if (seen === undefined) {
+    seen = new Set();
+    turnRequestIds.set(sessionId, seen);
+    if (turnRequestIds.size > CONFIG.maxCachedSessions) turnRequestIds.delete(turnRequestIds.keys().next().value!);
+  }
+  seen.add(requestId);
+  if (seen.size > 256) seen.delete(seen.values().next().value!);
   return {
-    requestId: uuid(hex.slice(0, 32), "4"),
+    requestId,
     requestSetId: uuid(sha256Hex(`qwenwork-connect:request-set:${hex.slice(0, 32)}`).slice(0, 32), "4"),
     traceId: sha256Hex(`qwenwork-connect:trace:${hex.slice(0, 32)}`).slice(0, 32),
   };
@@ -302,10 +328,9 @@ export function maasHeaders(params: {
   requestId: string;
   requestSetId: string;
   traceId: string;
-  taskType?: string;
   accept?: string;
 }): Record<string, string> {
-  const headers: Record<string, string> = {
+  return {
     Accept: params.accept ?? "text/event-stream",
     "x-session-id": params.sessionId,
     "x-mm-client-request-id": params.requestId,
@@ -314,6 +339,4 @@ export function maasHeaders(params: {
     "x-mm-request-set": params.requestSetId,
     "x-mm-device-type": CONFIG.deviceType,
   };
-  if (params.taskType !== undefined) headers["x-mm-client-request-task-type"] = params.taskType;
-  return headers;
 }

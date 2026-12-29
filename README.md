@@ -6,31 +6,30 @@
 
 ## 致谢
 
-协议细节与整体实现方式参考了 DSH 插件 **[qwenwork-connect](https://github.com/AlaIchhe/dsh-qwenwork-connect)**，在此致谢其作者。
-本项目做的是把同一套流程（设备码授权 / PAT 换取 / T1 续期 / 桌面会话 mint / MaaS 流式转发）移植到 pi 的扩展 API（`registerProvider` + `streamSimple`），并针对 pi-web 单进程多会话做了 T2 的会话隔离与有界缓存。
+协议细节与整体实现参考了 DSH 插件 **[qwenwork-connect](https://github.com/AlaIchhe/dsh-qwenwork-connect)**。本项目把同一套流程（设备码 / PAT 登录、T1 续期、桌面会话 mint、MaaS 流式转发）移植到 pi 扩展 API，并针对 pi-web 单进程多会话做了 T2 会话隔离与有界缓存。
 
 ## 安装
 
-pi 和 pi-web 共用同一套扩展：在一边装好，另一边也有。推荐用官方入口（`Settings › Plugins` / `pi install`），这样以后能在同一个页面里更新、禁用、删除。
+pi 和 pi-web 共用同一套扩展，推荐用官方入口安装（后续可在同一页面更新、禁用、删除）。
 
-### A. pi-web（官方默认方式）
+### A. pi-web
 
 1. **设置 › 插件 → 添加插件**
-2. 填来源，三选一：
-   - `git:https://github.com/dd-luka/pi-qwenwork-connect`（pi 会 clone 到 agent 目录的 `git/github.com/...` 下）
-   - `npm:pi-qwenwork-connect`（发布到 npm 之后）
-   - `/绝对路径/pi-qwenwork-connect`（本地文件夹；容器里填**容器内**路径）
-3. 选 **全局**（所有项目共用）还是**项目**（只在当前项目生效）。项目级的要先点 **信任项目** 才会加载 —— 未信任时插件是装不上去的。
-4. **新开会话**，或在已开的会话里点 **重新加载会话** / 发 `/reload`
+2. 来源三选一：
+   - `git:https://github.com/dd-luka/pi-qwenwork-connect`（clone 到 agent 目录）
+   - `npm:pi-qwenwork-connect`（发布到 npm 后）
+   - `/绝对路径/pi-qwenwork-connect`（容器里填**容器内**路径）
+3. 选 **全局** 或 **项目**（项目级需先点 **信任项目**）
+4. **新开会话**，或旧会话点 **重新加载会话** / 发 `/reload`
 
-终端里等价：`pi install git:https://github.com/dd-luka/pi-qwenwork-connect`。
-容器里没有 `pi` 的 PATH，命令行装要走镜像内置的那份：
+终端等价：`pi install git:https://github.com/dd-luka/pi-qwenwork-connect`。
+容器内没有 `pi` 的 PATH，用镜像内置的：
 
 ```bash
 docker exec pi-web /app/node_modules/.bin/pi install git:https://github.com/dd-luka/pi-qwenwork-connect
 ```
 
-> 容器部署要点：pi 的 agent 目录必须是挂载卷，否则重启容器全丢。本机的 compose 把宿主机 `/opt/pi-web/data/agent` 挂成容器里的 `/home/node/.pi/agent`，`git:` 方式 clone 下来就落在这个卷里。容器要能访问 github；访问不了就用本地文件夹方式，或直接把目录拷进 `~/.pi/agent/extensions/`（pi 自动发现该目录，见 C）。
+> 容器里 pi 的 agent 目录必须是挂载卷，否则重启全丢；容器需能访问 github，否则用本地文件夹或方式 C。
 
 ### B. 本地 pi 终端
 
@@ -38,79 +37,92 @@ docker exec pi-web /app/node_modules/.bin/pi install git:https://github.com/dd-l
 pi install git:https://github.com/dd-luka/pi-qwenwork-connect
 ```
 
-### C. 直接拷目录（离线 / 内网机器）
+### C. 直接拷目录（离线 / 内网）
 
 ```bash
 # 本地 pi
 mkdir -p ~/.pi/agent/extensions
 cp -R pi-qwenwork-connect ~/.pi/agent/extensions/qwenwork-connect
 
-# pi-web 容器（宿主机执行；容器以 uid 1000 跑，属主要改对）
+# pi-web 容器（宿主机执行，容器以 uid 1000 跑）
 D=/opt/pi-web/data/agent
 cp -a ./pi-qwenwork-connect $D/extensions/ && chown -R 1000:1000 $D/extensions/qwenwork-connect
 docker restart pi-web
 ```
 
-自动发现的扩展能热载（`/reload`），但**不会出现在「设置 › 插件」列表里**，也就享受不到一键更新。
+自动发现的扩展能 `/reload` 热载，但**不会出现在「设置 › 插件」列表**，也不能一键更新。
 
-## 第一次使用：从装好到能对话
+## 第一次使用
 
-装完不会自己弹登录，也不会自动多出模型。按这五步走：
+装完不会自动弹登录或自动多出模型，按五步走：
 
-1. **让扩展真正加载**：新开一个会话，或在旧会话点 **重新加载会话** / 发 `/reload`。**设置 › 插件** 里它的状态应是 `loaded`（`missing` / `disabled` 就是没进进程）。
-   装好后第一次进会话、且还没登录时，插件会自己提示一次登录入口（标记文件 `~/.pi/agent/qwenwork-connect-first-run.json`，只打扰一次）。
-   注意「**仅聊天 / Chat only**」这个工具预设**不加载任何扩展** —— 选别的预设，否则插件根本没进进程。
-2. **登录**：设置 › 模型 → 左下角 **【+ 添加 Provider】** → 在 OAuth 列表里选 **千问办公（qwenwork.cn）** → 点【登录】。
-   别在左侧那一列里找它 —— 那一列只列**已经有凭证**的 provider。还没登录时千问办公一定不在那里：没登录 → 拉不到模型目录 → 该 provider 零模型 → 面板把它收进【+ 添加 Provider】。新会话首页的「开始使用」步骤里也有同一个登录入口（这条未在 1.12.0 上实测）。
-3. **复制授权链接**：面板里会给出 `https://gateway.qwenwork.cn/device/selectAccounts?...` 这样一串地址。**容器里没有浏览器**，手动复制到你自己电脑上打开、选账号、授权；页面提示「无法打开客户端」是正常的（回调协议 `qwenwork-cn://` 没人接），插件是轮询设备令牌，不依赖回调。
-4. **确认登录到位**：面板显示已登录，或会话里发 `/qwenwork status` / `/qwenwork doctor`（doctor 会现场开一个 MaaS 会话，能打印出 `https://api9...` 就是真通了）。
-5. **确认模型出现在选择器里**：登录成功时 pi-web 会把该 provider 的默认模型（我们是 `qwenwork/flash`「标准」）自动设成可用，正常情况下**这一步不用动手**，直接发一句话即可。
-   想用上其它档位才需要动手：pi 有个 `enabledModels` 白名单（`~/.pi/agent/settings.json`，UI 上是设置 › 模型的勾选），**没勾选的模型不会出现在模型选择器里**，`/model` 也看不到。
+1. **让扩展加载**：新开会话或 `/reload`，**设置 › 插件** 状态应为 `loaded`（`missing` / `disabled` 即没进进程）。
+   首次进会话且未登录时会提示一次登录入口（标记文件 `~/.pi/agent/qwenwork-connect-first-run.json`）。
+   「**仅聊天 / Chat only**」工具预设不加载扩展，需选其他预设。
+2. **登录**：设置 › 模型 → 左下角 **【+ 添加 Provider】** → OAuth 列表选 **千问办公（qwenwork.cn）** → 【登录】。
+   左侧列表只列已有凭证的 provider，未登录时不会出现在那里。
+3. **复制授权链接**：如果没有自动弹出授权网页，把 `https://gateway.qwenwork.cn/device/selectAccounts?...` 复制到本机浏览器打开授权。
+4. **确认登录**：面板显示已登录，或会话里发 `/qwenwork status` / `/qwenwork doctor`（doctor 现场开一次 MaaS 会话，打印 `https://api9...` 即通）。
+5. **确认模型**：登录成功时默认模型 `qwenwork/flash`（「标准」）自动可用；要用其他档位需在设置 › 模型（或 `~/.pi/agent/settings.json` 的 `enabledModels`）勾选。
 
-之后每次换模型、看倍率都在模型选择器里，名称后面跟着固定格式的消耗倍率：`千问办公 · 标准 限免`、`千问办公 · 高级 x 1.00`、`Kimi-K3.1-Pro x 2.40`。倍率为 0 写「限免」而不是 x 0.00，其余两位小数；只有网关里叫「标准 / 高级」的两档加站点前缀（`千问办公 · `），别的模型名保持原样。
 
 ### 登录的其它途径
 
-- 有浏览器的终端：`/login qwenwork`。**注意这条只在 pi 终端成立** —— pi-web 输入框的内置命令表里没有 `/login`，网页里得走设置 › 模型 →【+ 添加 Provider】。
-- 容器里没 UI 可用：`node --experimental-strip-types test/login-cli.ts`，它打印授权链接，你在本机浏览器点一下，进程轮询拿 T1 并写进 `auth.json`。
-- 完全无人值守：设 `QWENWORK_PAT`（个人访问令牌）跳过设备码。**注意：这条分支只做了单测，没有用真 PAT 实测过。**
+- 有浏览器终端：`/login qwenwork`（仅在 pi 终端成立，pi-web 网页里走设置 › 模型 →【+ 添加 Provider】）。
+- 无 UI 容器：`node --experimental-strip-types test/login-cli.ts`，打印授权链接并写入 `auth.json`。
+- 完全无人值守：设 `QWENWORK_PAT`。**该分支只做了单测，未用真 PAT 实测。**
+
+## 积分与用量（重要）
+
+状态栏在选中千问办公模型时显示：
+
+- **剩余积分**：来自 `account-context` 的 `quota.remaining`。
+- **上轮消耗**：来自每轮账单详情，按本轮所有请求 id 汇总**已确认扣费**；未结算时不会显示为 0。
+
+**单次对话的 `usage` 消耗数据是按模型倍率折算的估算千问积分（credits），不是美元计价，也不等于实际扣费。** 模型列表里的 `cost` 是按倍率换算的积分/百万 token（基准 x1 = 输入 200 / 输出 800 / 缓存读 4，缓存写暂按输入价），pi 用它估算每条消息的 `usage.cost`；真实扣费以千问办公账单为准。模型名后的 `x 1.00` 等也只是消耗倍率，不是价格。
+
+计费查询策略：
+
+- 轮次结束后从该时刻起按 **5s → 30s → 60s → 120s** 有界重试账单详情；全部请求 id 结算后立即停止，普通短轮次通常只查一次（实测简单单请求约 2 秒结算）。
+- 每轮只重查未结算的 id，不会重复计入；并发限制为 4。
+- 401 / 403 / 429 时暂停该会话查账 60 秒，但不丢弃请求 id，恢复后继续。
+- 到 120 秒仍未结算的金额不会写 0，状态栏只显示余额。
 
 ## 环境变量
 
 | 变量 | 默认 | 作用 |
 | --- | --- | --- |
-| `QWENWORK_GATEWAY` | `https://gateway.qwenwork.cn` | 覆盖网关（联调 / 走代理） |
+| `QWENWORK_GATEWAY` | `https://gateway.qwenwork.cn` | 覆盖网关（联调 / 代理） |
 | `QWENWORK_PAT` | 空 | 免浏览器登录的个人访问令牌 |
 | `QWENWORK_BASE_SUFFIX` | 空 | 追加到 mint 返回的 MaaS base_url |
 | `QWENWORK_PROTOCOL_OVERRIDE` | 空 | `id=anthropic-messages,...` 强制某些模型走原生协议 |
 | `QWENWORK_DEVICE_TYPE` | 按平台推断 | `x-mm-device-type` 头 |
-| `QWENWORK_MAX_CACHED_SESSIONS` | 64 | 会话级 T2 缓存条数上限（pi-web 必须有限） |
-| `QWENWORK_TIMEOUT_MS` | 30000 | 普通请求超时 |
-| `QWENWORK_LOGIN_TIMEOUT_MS` / `QWENWORK_LOGIN_POLL_MS` | 300000 / 2000 | 设备码轮询 |
+| `QWENWORK_MAX_CACHED_SESSIONS` | 64 | 会话级缓存条数上限（T2 与积分状态） |
+| `QWENWORK_TIMEOUT_MS` | 30000 | 普通请求 / 目录 / 设备码轮询超时 |
+| `QWENWORK_LOGIN_TIMEOUT_MS` / `QWENWORK_LOGIN_POLL_MS` | 300000 / 2000 | 设备码整体等待 / 轮询间隔 |
 | `QWENWORK_CATALOG_TTL_MS` | 300000 | 模型目录内存缓存时长 |
-| `QWENWORK_CACHE_FILE` | `<agent 目录>/qwenwork-catalog.json` | 目录落盘位置（测试用临时文件覆盖） |
-| `QWENWORK_DEBUG` | 关 | `=1` 往 stderr 打脱敏诊断，容器日志可见 |
+| `QWENWORK_CACHE_FILE` | `<agent 目录>/qwenwork-catalog.json` | 目录落盘位置 |
+| `QWENWORK_DEBUG` | 关 | `=1` 往 stderr 打脱敏诊断 |
 
 ## 已知坑
 
-1. **别把目录里的 `protocol: anthropic` 直接映射成 `model.api="anthropic-messages"`。** pi 对非 openai 协议会绕过插件的 `streamSimple`，改用 provider 的 `baseUrl`（网关域名）走内置实现，结果 `404 (no body)`。实测 MaaS 域 `api9.qwenwork.cn` 对 `/v1/chat/completions`、`/v1/messages`、`/v1/responses` 都返 200，所以目录统一发 `openai-completions`，想试原生协议请显式设 `QWENWORK_PROTOCOL_OVERRIDE`（**该逃生门未实测**）。
-
-2. **pi-web 的模型供应商图标不是插件能控制的东西。** pi 的 `ProviderConfig` 没有 logo 字段，pi-web 的 `PROVIDER_ICONS` 又是一张编译进静态 chunk 的常量表，认不出的 id 一律退化成方框首字母（`qwenwork` 显示成 `Q`）。想要真实图标只能改 pi-web（上游 PR），本仓库不提供改部署文件的补丁做法。
+1. **不要把目录里的 `protocol: anthropic` 映射成 `model.api="anthropic-messages"`。** pi 对非 openai 协议会绕过插件的 `streamSimple`，改用 provider 的 `baseUrl` 走内置实现，结果 `404 (no body)`。实测 MaaS 域对 `/v1/chat/completions`、`/v1/messages`、`/v1/responses` 都返 200，所以目录统一走 `openai-completions`；要试原生协议需显式设 `QWENWORK_PROTOCOL_OVERRIDE`（该逃生门未实测）。
+2. **pi-web 的模型供应商图标由 pi-web 自己决定。** 插件没有 logo 字段，pi-web 的图标表也编译在静态 chunk 里，认不出的 id 退化成首字母方框（`qwenwork` 显示 `Q`）。
 
 ## 命令
 
 `/qwenwork`（不带参数 = status）：
 
-- `status` — 已登录与否、缓存里有多少个模型、T2 缓存条数、网关地址
+- `status` — 登录状态、模型数、T2 缓存条数、网关、积分余额
 - `refresh` — 清缓存并重新拉模型目录
-- `doctor` — 现场 mint 一个 T2，打印 MaaS 地址与会话 id，用来验登录是否真通
-- `logout` — 清 T2 缓存（删凭据请用 `/logout qwenwork`）
+- `doctor` — 现场 mint 一个 T2，验证登录是否真通
+- `logout` — 清 T2 缓存（删除凭据用 `/logout qwenwork`）
 
 ## 测试
 
 ```bash
-npm test                     # 17 项自检，打假网关，不碰真账号
-node test/show-names.mts         # 看线上目录的展示名与倍率格式（需已登录）
+npm test                     # 29 项自检，假网关，不碰真账号
+node test/show-names.mts     # 看线上目录展示名与倍率（需已登录）
 # 真网关会话隔离（需已登录）：
 docker exec pi-dev sh -lc 'cd /work/qwenwork-connect && node --experimental-strip-types test/session-isolation.ts'
 ```
@@ -118,20 +130,24 @@ docker exec pi-dev sh -lc 'cd /work/qwenwork-connect && node --experimental-stri
 ## 目录结构
 
 ```
-index.ts
-src/config.ts     # 站点常量与全部可调口径（环境变量覆盖）
-src/auth.ts       # 设备码 PKCE、轮询、PAT 换取、T1 续期
-src/maas.ts       # 桌面会话 mint / 轮换 / 会话级 T2 缓存 / 请求头
-src/catalog.ts    # chat-modes 目录 → pi 模型表（含协议映射）
-src/stream.ts     # streamSimple：SSE 转发成 pi 的事件流
-src/http.ts       # 带超时的 fetch 封装、错误分类
-src/pi-ai.ts      # pi-ai 兼容层的类型与常量
-test/selftest.ts  # 17 项自检（假网关）
-test/mock-gateway.mjs  # 假网关
-test/login-cli.ts # 无 UI 的设备码登录
-test/show-names.mts # 打印真实目录里每个模型的展示名（含倍率）
-test/refresh-cli.ts    # T1 续期探针
+index.ts              # 扩展入口：provider 注册、/qwenwork 命令、积分状态栏
+src/config.ts         # 站点常量与全部可调口径（环境变量覆盖）
+src/auth.ts           # 设备码 PKCE、轮询、PAT 换取、T1 续期
+src/maas.ts           # 桌面会话 mint / 轮换 / 会话级 T2 缓存 / 请求头
+src/catalog.ts        # chat-modes 目录 → pi 模型表
+src/stream.ts         # streamSimple：事件转发与 T2 401 重试
+src/balance.ts        # 账号积分余额
+src/billing.ts        # 按轮账本详情与状态栏文案
+src/first-run.ts      # 首次使用登录提示
+src/http.ts           # 带超时的请求封装、错误分类、脱敏
+src/pi-ai.ts          # pi-ai 兼容边界与错误事件构造
+test/selftest.ts      # 29 项自检（假网关）
+test/mock-gateway.mjs # 假网关
+test/login-cli.ts     # 无 UI 设备码登录
+test/show-names.mts   # 打印真实目录展示名
+test/refresh-cli.ts   # 刷新目录并落盘
 test/session-isolation.ts # 真网关会话隔离
+test/smoke-in-container.sh # 容器内假网关端到端
 ```
 
 要求 Node >= 22.6（直接跑 `.ts`），pi >= 1.x。

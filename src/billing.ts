@@ -1,0 +1,60 @@
+/**
+ * 按轮真实积分消耗（站点域名，非网关）：
+ * GET {SITE.origin}/user/billings/sessions/{桌面会话UUID}/turns/{requestId}/details
+ *
+ * 服务端语义（对齐 DSH qwenwork-connect 实测结论）：transaction_amount 为带符号数值，
+ * 负且非零 = 已确认扣费；404 / 零 / 正数 = 尚未结算（不能当作免费，返回 null 让调用方重试）。
+ */
+
+import { SITE } from "./config.ts";
+import { QwenError, gatewayHeaders, isRecord, requestJson } from "./http.ts";
+import type { FetchLike } from "./types.ts";
+
+/** 已结算返回正数消耗（积分），未结算返回 null */
+export async function fetchTurnCredits(options: {
+  token: string;
+  sessionUuid: string;
+  turnId: string;
+  fetchImpl?: FetchLike;
+  signal?: AbortSignal;
+}): Promise<number | null> {
+  const path = `/user/billings/sessions/${encodeURIComponent(options.sessionUuid)}/turns/${encodeURIComponent(options.turnId)}/details`;
+  let amount: number;
+  try {
+    const result = await requestJson(
+      "turn-details",
+      `${SITE.origin}${path}`,
+      { headers: gatewayHeaders({ token: options.token }) },
+      { fetchImpl: options.fetchImpl, signal: options.signal },
+    );
+    const data = isRecord(result.data) && isRecord(result.data.data) ? result.data.data : null;
+    const raw = data?.transaction_amount;
+    amount =
+      typeof raw === "number" && Number.isFinite(raw)
+        ? raw
+        : typeof raw === "string" && /^-?\d+(\.\d+)?$/.test(raw)
+          ? Number(raw)
+          : NaN;
+  } catch (error) {
+    if (error instanceof QwenError && error.status === 404) return null;
+    throw error;
+  }
+  if (!Number.isFinite(amount) || amount >= 0) return null;
+  return -amount;
+}
+
+/** 从轮次结束时刻起的有界查账时间点（毫秒）：5s → 30s → 60s → 120s */
+export const TURN_POLL_OFFSETS_MS = [5_000, 30_000, 60_000, 120_000] as const;
+
+/** 状态栏文案：标签用默认灰，余额绿加粗、上轮黄（pi-web 支持 16 色 ANSI） */
+const greenBold = (value: number): string => `\u001b[1;32m${value.toFixed(2)}\u001b[0m`;
+const yellow = (value: number): string => `\u001b[33m${value.toFixed(2)}\u001b[0m`;
+
+export function composeBalanceStatus(
+  remaining: number,
+  exceeded: boolean,
+  turnCredits: number | null,
+): string {
+  const base = `千问办公积分 ${greenBold(remaining)}${exceeded ? "（已超额）" : ""}`;
+  return turnCredits === null ? base : `${base} · 上轮 ${yellow(-turnCredits)}`;
+}

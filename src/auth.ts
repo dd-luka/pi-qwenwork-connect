@@ -106,9 +106,11 @@ export async function pollDeviceToken(params: {
     let status: number;
     let text: string;
     try {
+      const timeout = AbortSignal.timeout(CONFIG.requestTimeoutMs);
+      const signal = params.signal !== undefined ? AbortSignal.any([params.signal, timeout]) : timeout;
       const response = await activeFetch(url, {
         headers: gatewayHeaders(),
-        signal: params.signal,
+        signal,
       });
       status = response.status;
       text = await response.text();
