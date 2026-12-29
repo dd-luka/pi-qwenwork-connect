@@ -6,9 +6,8 @@
 
 ## 致谢
 
-协议细节与整体实现方式参考了 DSH 插件 **qwenwork-connect**（<https://github.com/AlaIchhe/dsh-qwenwork-connect>），在此致谢其作者。本项目做的是把同一套流程（设备码授权 / PAT 换取 / T1 续期 / 桌面会话 mint / MaaS 流式转发）移植到 pi 的扩展 API（`registerProvider` + `streamSimple`），并针对 pi-web 单进程多会话做了 T2 的会话隔离与有界缓存。
-
-另：网上已有的 `ErkundenSie/pi-qwenwork-provider`（provider id `qwenwork-browser`）走的是**反代官方桌面 App + 复用其 WASM 签名组件**的路线，和本插件是两条不同路子，可以同时装、互不覆盖。
+协议细节与整体实现方式参考了 DSH 插件 **[qwenwork-connect](https://github.com/AlaIchhe/dsh-qwenwork-connect)**，在此致谢其作者。
+本项目做的是把同一套流程（设备码授权 / PAT 换取 / T1 续期 / 桌面会话 mint / MaaS 流式转发）移植到 pi 的扩展 API（`registerProvider` + `streamSimple`），并针对 pi-web 单进程多会话做了 T2 的会话隔离与有界缓存。
 
 ## 安装
 
@@ -69,10 +68,6 @@ docker restart pi-web
 
 之后每次换模型、看倍率都在模型选择器里，名称后面跟着固定格式的消耗倍率：`千问办公 · 标准 限免`、`千问办公 · 高级 x 1.00`、`Kimi-K3.1-Pro x 2.40`。倍率为 0 写「限免」而不是 x 0.00，其余两位小数；只有网关里叫「标准 / 高级」的两档加站点前缀（`千问办公 · `），别的模型名保持原样。
 
-### 关于「自动触发登录」
-
-做不到，也是刻意的：pi-web 所有会话跑在同一个进程里，扩展在加载时主动弹登录提示会变成「每个会话都弹一次」，而且设备码流程需要人去点链接，弹在错误的会话里反而更乱。所以本插件只把 OAuth provider 注册好，登录入口交给 pi-web 自己的「开始使用 / 设置 › 模型」页面；未登录时的报错文案也直接指向那两个入口。
-
 ### 登录的其它途径
 
 - 有浏览器的终端：`/login qwenwork`。**注意这条只在 pi 终端成立** —— pi-web 输入框的内置命令表里没有 `/login`，网页里得走设置 › 模型。
@@ -98,9 +93,6 @@ docker restart pi-web
 ## 已知坑
 
 1. **别把目录里的 `protocol: anthropic` 直接映射成 `model.api="anthropic-messages"`。** pi 对非 openai 协议会绕过插件的 `streamSimple`，改用 provider 的 `baseUrl`（网关域名）走内置实现，结果 `404 (no body)`。实测 MaaS 域 `api9.qwenwork.cn` 对 `/v1/chat/completions`、`/v1/messages`、`/v1/responses` 都返 200，所以目录统一发 `openai-completions`，想试原生协议请显式设 `QWENWORK_PROTOCOL_OVERRIDE`（**该逃生门未实测**）。
-2. T2 有 `ttl_ms` / `expires_at_ms`，插件按 `computeRefreshLeadMs` 提前重开；推理遇 401 会 `refresh: true` 强制重开一次。换了 T1（重新登录）会整片丢掉旧 T2 缓存。
-3. 「关掉浏览器页面后任务继续跑」是 pi-web 自身的会话保活，本插件不参与。
-4. 目录每天会变，模型数、倍率以 `/qwenwork refresh` 拉到的为准。
 
 ## 命令
 
@@ -119,56 +111,6 @@ node test/show-names.mts         # 看线上目录的展示名与倍率格式（
 # 真网关会话隔离（需已登录）：
 docker exec pi-dev sh -lc 'cd /work/qwenwork-connect && node --experimental-strip-types test/session-isolation.ts'
 ```
-
-### pi-web 三场景怎么验
-
-pi-web 的 HTTP 入口是 **HTTP Basic，用户名固定 `pi`**（`lib/web-auth.ts` 里的 `PI_WEB_AUTH_USERNAME`），而且 API 请求必须带同源 `Origin` 头，否则 401/403；反复试错会被 `lib/auth-throttle.ts` 限流成 429。
-
-```bash
-B=http://127.0.0.1:30141; O="Origin: http://127.0.0.1:30141"
-# 1) 新建会话 + 2) 并发多会话：同时发两个，看两个会话文件各自有回复
-curl -s -u "pi:$PI_WEB_PASSWORD" -H "$O" -H 'content-type: application/json' -X POST $B/api/agent/new \
-  -d '{"cwd":"/home/node/pi-cwd/xxx","type":"prompt","message":"只回复两个字母：AAA","provider":"qwenwork","modelId":"flash"}'
-# 3) 空闲回收：闲置超过 PI_WEB_IDLE_TIMEOUT_MS（默认 300s）后再对同一 sessionId 发一轮，
-#    能正常回话就说明回收后重建会话 + T2 复用/重 mint 都没问题
-curl -s -u "pi:$PI_WEB_PASSWORD" -H "$O" -H 'content-type: application/json' -X POST $B/api/agent/<sessionId> \
-  -d '{"type":"prompt","message":"只回复两个字母：R2"}'
-```
-
-跑完 `curl $B/api/agent/running` 应为 `"runningSessionIds":[]`；回复文本可在容器内 `/home/node/.pi/agent/sessions/--<cwd>--/<时间戳>_<sessionId>.jsonl` 里核对。
-
-## 模型供应商图标（pi-web 的模型页）
-
-pi-web 在「设置 › 模型」的 provider 列表和模型选择处会画一个图标，认不出的 provider 退化成方框里的首字母（我们这边是个 `Q`）。这个图标**扩展声明不了**，原因在宿主侧：
-
-- pi 的 `ProviderConfig` 里没有 logo/icon 字段（`@earendil-works/pi-coding-agent` 的 `dist/core/extensions/types.d.ts`，字段只有 `name`/`baseUrl`/`apiKey`/`api`/`models`/`oauth`/`headers` 等）；
-- pi-web 的 `components/ProviderIcon.tsx` 里 `PROVIDER_ICONS` 是一张写死的常量表，`{ providerId: { symbol, color } }`，symbol 指向 `public/provider-icons.svg` 里的 `<symbol id>`；这张表编译进了客户端 chunk（`/app/.next/static/chunks/app/page-<hash>.js`）。
-
-所以只能给部署补两个只读挂载。仓库里带了做这件事的脚本和素材：
-
-- `assets/qwenwork-256.png` —— 千问办公的官方图标，从本机桌面端 `QwenWorkCN\<版本>\resources\window-icon.ico` 的 256px 帧里取的（商标归阿里所有，只用于本地识别）。
-- `tools/pi-web-icon.sh` —— 从容器里抄出 sprite 和 chunk，加一个 `qwenwork` symbol（内嵌上面那张 PNG，保住品牌绿）+ 往 `PROVIDER_ICONS` 里插一条 `qwenwork:{symbol:"qwenwork",color:!0}`，最后打印要加的两行挂载。
-
-在跑 pi-web 容器的那台机器上：
-
-```bash
-tools/pi-web-icon.sh pi-web /opt/pi-web/brand
-```
-
-把脚本输出的两行加进 compose 的 `volumes`，再 `docker compose up -d`：
-
-```yaml
-    volumes:
-      - /opt/pi-web/brand/provider-icons.svg:/app/public/provider-icons.svg:ro
-      - /opt/pi-web/brand/page.patched.js:/app/.next/static/chunks/app/page-<hash>.js:ro
-```
-
-注意两点：**pi-web 升级后 chunk 的哈希名会变**，挂载会指到一个不存在的旧文件（图标退回 `Q`），重跑一次脚本就行；另外别把 provider id 改成 `qwen` 去蹭 pi-web 自带的那个 Qwen 图标——`qwen` 是官方 DashScope provider 的 id，蹭上会跟人家的模型和凭据打架。
-## 落盘的东西
-
-- 凭据：pi 的 `auth.json` 里键 `qwenwork`（`{type:"oauth", access, refresh, expires}`）
-- 模型目录缓存：`<agent 目录>/qwenwork-catalog.json`
-- 日志：插件 `log()` 走 stderr，仅在 `QWENWORK_DEBUG=1` 时输出，内容已脱敏（只到令牌前 12 位哈希）
 
 ## 目录结构
 
