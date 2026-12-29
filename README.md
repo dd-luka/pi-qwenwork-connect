@@ -60,7 +60,8 @@ docker restart pi-web
 1. **让扩展真正加载**：新开一个会话，或在旧会话点 **重新加载会话** / 发 `/reload`。**设置 › 插件** 里它的状态应是 `loaded`（`missing` / `disabled` 就是没进进程）。
    装好后第一次进会话、且还没登录时，插件会自己提示一次登录入口（标记文件 `~/.pi/agent/qwenwork-connect-first-run.json`，只打扰一次）。
    注意「**仅聊天 / Chat only**」这个工具预设**不加载任何扩展** —— 选别的预设，否则插件根本没进进程。
-2. **登录**：设置 › 模型 → 找到 **千问办公（qwenwork.cn）** → 点【登录】。全新用户也可以在新会话首页的「开始使用」步骤里直接点它的【登录】（pi-web 会把带 OAuth 的 provider 列成一行）。
+2. **登录**：设置 › 模型 → 左下角 **【+ 添加 Provider】** → 在 OAuth 列表里选 **千问办公（qwenwork.cn）** → 点【登录】。
+   别在左侧那一列里找它 —— 那一列只列**已经有凭证**的 provider。还没登录时千问办公一定不在那里：没登录 → 拉不到模型目录 → 该 provider 零模型 → 面板把它收进【+ 添加 Provider】。新会话首页的「开始使用」步骤里也有同一个登录入口（这条未在 1.12.0 上实测）。
 3. **复制授权链接**：面板里会给出 `https://gateway.qwenwork.cn/device/selectAccounts?...` 这样一串地址。**容器里没有浏览器**，手动复制到你自己电脑上打开、选账号、授权；页面提示「无法打开客户端」是正常的（回调协议 `qwenwork-cn://` 没人接），插件是轮询设备令牌，不依赖回调。
 4. **确认登录到位**：面板显示已登录，或会话里发 `/qwenwork status` / `/qwenwork doctor`（doctor 会现场开一个 MaaS 会话，能打印出 `https://api9...` 就是真通了）。
 5. **确认模型出现在选择器里**：登录成功时 pi-web 会把该 provider 的默认模型（我们是 `qwenwork/flash`「标准」）自动设成可用，正常情况下**这一步不用动手**，直接发一句话即可。
@@ -70,7 +71,7 @@ docker restart pi-web
 
 ### 登录的其它途径
 
-- 有浏览器的终端：`/login qwenwork`。**注意这条只在 pi 终端成立** —— pi-web 输入框的内置命令表里没有 `/login`，网页里得走设置 › 模型。
+- 有浏览器的终端：`/login qwenwork`。**注意这条只在 pi 终端成立** —— pi-web 输入框的内置命令表里没有 `/login`，网页里得走设置 › 模型 →【+ 添加 Provider】。
 - 容器里没 UI 可用：`node --experimental-strip-types test/login-cli.ts`，它打印授权链接，你在本机浏览器点一下，进程轮询拿 T1 并写进 `auth.json`。
 - 完全无人值守：设 `QWENWORK_PAT`（个人访问令牌）跳过设备码。**注意：这条分支只做了单测，没有用真 PAT 实测过。**
 
