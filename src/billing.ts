@@ -10,6 +10,15 @@ import { SITE } from "./config.ts";
 import { QwenError, gatewayHeaders, isRecord, requestJson } from "./http.ts";
 import type { FetchLike } from "./types.ts";
 
+/** 站点计费接口比网关多认语言，UA 带 Windows 平台段（对齐官方） */
+function billingHeaders(token: string): Record<string, string> {
+  return {
+    ...gatewayHeaders({ token }),
+    "User-Agent": `QwenWork/${SITE.appVersion} (Windows; ${SITE.arch})`,
+    "x-mule-language": "zh-CN",
+  };
+}
+
 /** 已结算返回正数消耗（积分），未结算返回 null */
 export async function fetchTurnCredits(options: {
   token: string;
@@ -24,7 +33,7 @@ export async function fetchTurnCredits(options: {
     const result = await requestJson(
       "turn-details",
       `${SITE.origin}${path}`,
-      { headers: gatewayHeaders({ token: options.token }) },
+      { headers: billingHeaders(options.token) },
       { fetchImpl: options.fetchImpl, signal: options.signal },
     );
     const data = isRecord(result.data) && isRecord(result.data.data) ? result.data.data : null;

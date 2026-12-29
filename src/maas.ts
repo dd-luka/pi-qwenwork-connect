@@ -278,55 +278,57 @@ export function t2CacheStats(): { sessions: number; identity: string | null } {
   return { sessions: cache.size, identity: lastIdentity };
 }
 
-let requestCounter = 0;
-
-/** 本轮（agent run）发过的 x-mm-client-request-id，账本按它精确归因；会话级有界缓存 */
-const turnRequestIds = new Map<string, Set<string>>();
-
-/** 取走并清空：agent_settled 后查账用，避免重复计入上一轮 */
-export function drainTurnRequestIds(sessionUuid: string): string[] {
-  const ids = turnRequestIds.get(sessionUuid);
-  turnRequestIds.delete(sessionUuid);
-  return ids ? [...ids] : [];
+export interface TurnTransportContext {
+  requestId: string;
+  traceId: string;
 }
 
+/** 当前用户轮次的关联 id：同一轮内多次模型请求（工具循环 / 重试）复用同一个
+ * x-mm-client-request-id，服务端才能把一轮归集成一条账单行。 */
+const currentTurns = new Map<string, TurnTransportContext>();
+/** 本轮发过的 requestId，agent_settled 后查账用；会话级有界缓存 */
+const turnRequestIds = new Map<string, Set<string>>();
 
-/** 同一轮请求复用一组关联 id（服务端排障用）；形状按桌面端 */
-export function turnTransportContext(sessionId: string): {
-  requestId: string;
-  requestSetId: string;
-  traceId: string;
-} {
-  const hex = sha256Hex(`qwenwork-connect:request:${sessionId}:${requestCounter++}`);
-  const uuid = (source: string, version: string): string => {
-    const chars = source.split("");
-    chars[12] = version;
-    const variant = Number.parseInt(chars[16]!, 16);
-    chars[16] = ((variant & 0b0011) | 0b1000).toString(16).padStart(1, "0");
-    const joined = chars.join("");
-    return `${joined.slice(0, 8)}-${joined.slice(8, 12)}-${joined.slice(12, 16)}-${joined.slice(16, 20)}-${joined.slice(20, 32)}`;
+/** 新的用户轮次开始（pi 的 before_agent_start）：生成本轮 requestId，本轮所有请求共用 */
+export function beginTurn(rawSessionId: string): TurnTransportContext {
+  const sessionUuid = normalizeDesktopSessionUuid(rawSessionId);
+  const requestId = crypto.randomUUID();
+  const context: TurnTransportContext = {
+    requestId,
+    // 官方每轮由 OTel 生成 W3C trace-id；不可用时回退 randomUUID 去横杠，形状均为 32 位小写 hex
+    traceId: crypto.randomUUID().replaceAll("-", ""),
   };
-  const requestId = uuid(hex.slice(0, 32), "4");
-  let seen = turnRequestIds.get(sessionId);
+  currentTurns.set(sessionUuid, context);
+  if (currentTurns.size > CONFIG.maxCachedSessions) currentTurns.delete(currentTurns.keys().next().value!);
+  let seen = turnRequestIds.get(sessionUuid);
   if (seen === undefined) {
     seen = new Set();
-    turnRequestIds.set(sessionId, seen);
+    turnRequestIds.set(sessionUuid, seen);
     if (turnRequestIds.size > CONFIG.maxCachedSessions) turnRequestIds.delete(turnRequestIds.keys().next().value!);
   }
   seen.add(requestId);
   if (seen.size > 256) seen.delete(seen.values().next().value!);
-  return {
-    requestId,
-    requestSetId: uuid(sha256Hex(`qwenwork-connect:request-set:${hex.slice(0, 32)}`).slice(0, 32), "4"),
-    traceId: sha256Hex(`qwenwork-connect:trace:${hex.slice(0, 32)}`).slice(0, 32),
-  };
+  return context;
+}
+
+/** 当前轮的关联 id（同轮内幂等复用）；尚未登记轮次时按需开一轮 */
+export function turnTransportContext(sessionId: string): TurnTransportContext {
+  return currentTurns.get(normalizeDesktopSessionUuid(sessionId)) ?? beginTurn(sessionId);
+}
+
+/** 取走并清空：agent_settled 后查账用，避免重复计入上一轮 */
+export function drainTurnRequestIds(sessionUuid: string): string[] {
+  const key = normalizeDesktopSessionUuid(sessionUuid);
+  const ids = turnRequestIds.get(key);
+  turnRequestIds.delete(key);
+  currentTurns.delete(key);
+  return ids ? [...ids] : [];
 }
 
 /** MaaS 推理头（Authorization 由 pi-ai 按 apiKey 自己加，这里不碰） */
 export function maasHeaders(params: {
   sessionId: string;
   requestId: string;
-  requestSetId: string;
   traceId: string;
   accept?: string;
 }): Record<string, string> {
@@ -336,7 +338,6 @@ export function maasHeaders(params: {
     "x-mm-client-request-id": params.requestId,
     "x-mm-client-request-source": "qwenwork_desktop",
     "x-mm-client-trace-id": params.traceId,
-    "x-mm-request-set": params.requestSetId,
     "x-mm-device-type": CONFIG.deviceType,
   };
 }

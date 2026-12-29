@@ -9,7 +9,7 @@ import { buildAuthorizeUrl, buildRefreshBody, credentialFromPoll, exchangePat, p
 import { cachedModels, modelDisplayName, parseCatalogPayload, fetchCatalog, resetCatalogCache, toProviderModels } from "../src/catalog.ts";
 import { CONFIG, PATHS } from "../src/config.ts";
 import { QwenError } from "../src/http.ts";
-import { acquireT2, clearT2Cache, drainTurnRequestIds, invalidateT2, maasHeaders, normalizeDesktopSessionUuid, normalizeMaasBaseUrl, t2CacheStats, turnTransportContext } from "../src/maas.ts";
+import { acquireT2, beginTurn, clearT2Cache, drainTurnRequestIds, invalidateT2, maasHeaders, normalizeDesktopSessionUuid, normalizeMaasBaseUrl, t2CacheStats, turnTransportContext } from "../src/maas.ts";
 import { streamQwenwork } from "../src/stream.ts";
 import { friendlyError } from "../src/stream.ts";
 import { fetchBalance, parseBalance } from "../src/balance.ts";
@@ -178,8 +178,9 @@ test("MaaS 头：带会话与关联 id，不带 Authorization", () => {
   const turn = turnTransportContext("S");
   const headers = maasHeaders({ sessionId: "S", ...turn });
   assert.equal(headers["x-session-id"], "S");
-  assert.equal(headers["x-mm-request-set"], turn.requestSetId);
-  assert.match(headers["x-mm-client-request-id"], /^[0-9a-f-]{36}$/);
+  assert.match(headers["x-mm-client-request-id"], /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  assert.match(headers["x-mm-client-trace-id"], /^[0-9a-f]{32}$/);
+  assert.equal("x-mm-request-set" in headers, false, "官方桌面端不发 x-mm-request-set");
   assert.equal("Authorization" in headers, false);
 });
 
@@ -443,11 +444,13 @@ test("积分余额：fetchBalance 走网关 account-context，带版本头和 Be
   let seenUrl = "";
   let seenAuth = "";
   let seenVersion = "";
+  let seenUA = "";
   const fetchImpl = ((url: string, init?: RequestInit) => {
     seenUrl = url;
     const headers = init?.headers as Record<string, string>;
     seenAuth = headers.Authorization ?? "";
     seenVersion = headers["X-QwenWork-Version"] ?? "";
+    seenUA = headers["User-Agent"] ?? "";
     return Promise.resolve(
       jsonResponse({ code: "ok", data: { quota: { remaining: 668.09, exceeded: false } } }),
     );
@@ -457,7 +460,8 @@ test("积分余额：fetchBalance 走网关 account-context，带版本头和 Be
   assert.equal(balance?.exceeded, false);
   assert.ok(seenUrl.startsWith(`${CONFIG.gateway}/api/v1/adapter/user/account-context?include=`), seenUrl);
   assert.equal(seenAuth, "Bearer T1-fake");
-  assert.equal(seenVersion, "2.9.2");
+  assert.ok(seenVersion.length > 0, "缺 X-QwenWork-Version 头");
+  assert.ok(seenUA.startsWith("qoderwork/"), "通用 UA 应为官方 qoderwork/ 前缀");
 });
 
 test("积分状态栏：当前模型不是千问办公时清空，不取密钥不联网", async () => {
@@ -507,6 +511,21 @@ test("按轮账本：负数=已结算，零/正/404=未结算", async () => {
     fetchImpl: () => Promise.resolve(new Response("nope", { status: 404 })),
   });
   assert.equal(missing, null);
+  let billingHeaders: Record<string, string> = {};
+  await fetchTurnCredits({
+    token: "T1",
+    sessionUuid: "s-1",
+    turnId: "t-1",
+    fetchImpl: ((_url: string, init?: RequestInit) => {
+      billingHeaders = init?.headers as Record<string, string>;
+      return Promise.resolve(jsonResponse({ code: "ok", data: { transaction_amount: -1 } }));
+    }) satisfies FetchLike,
+  });
+  assert.ok(billingHeaders["User-Agent"]?.startsWith("QwenWork/"), "计费 UA 要带 QwenWork/ 前缀");
+  assert.equal(billingHeaders["User-Agent"], `QwenWork/2.10.0 (Windows; x64)`);
+  assert.equal(billingHeaders["X-QwenWork-Platform"], "win32");
+  assert.equal(billingHeaders["X-QwenWork-Arch"], "x64");
+  assert.equal(billingHeaders["x-mule-language"], "zh-CN");
 });
 
 test("状态栏文案：标签灰色，余额绿加粗、上轮黄", () => {
@@ -521,10 +540,14 @@ test("状态栏文案：标签灰色，余额绿加粗、上轮黄", () => {
   );
 });
 
-test("requestId 登记：同会话累积，drain 后清空", () => {
-  const ids = [turnTransportContext("drain-me").requestId, turnTransportContext("drain-me").requestId];
-  assert.equal(drainTurnRequestIds("drain-me").length, 2);
+test("requestId 登记：同轮复用同一个 id，drain 后清空", () => {
+  const first = turnTransportContext("drain-me").requestId;
+  const sameTurn = turnTransportContext("drain-me").requestId;
+  assert.equal(sameTurn, first, "同轮内多次请求应复用同一 x-mm-client-request-id");
+  assert.deepEqual(drainTurnRequestIds("drain-me"), [first]);
   assert.equal(drainTurnRequestIds("drain-me").length, 0);
+  const nextTurn = turnTransportContext("drain-me").requestId;
+  assert.notEqual(nextTurn, first, "新一轮应换新的 requestId");
 });
 
 // --- 8. 目录缓存与 T2 轮换 ---
@@ -802,6 +825,7 @@ test("计费轮询：只重查未结算 id，结算齐后停止", async () => {
     const sessionId = "poll-session-two";
     const desktopUuid = normalizeDesktopSessionUuid(sessionId);
     turnTransportContext(desktopUuid);
+    beginTurn(desktopUuid);
     turnTransportContext(desktopUuid);
     const ctx = {
       model: { provider: "qwenwork" },
@@ -819,6 +843,87 @@ test("计费轮询：只重查未结算 id，结算齐后停止", async () => {
     await advance(200_000);
     const callsAfter = [...seen.values()].reduce((a, b) => a + b, 0);
     assert.equal(callsAfter, callsAt30, "全部结算后不应再查");
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
+});
+
+test("计费轮询：旧轮结果不覆盖新轮且停止轮询", async () => {
+  const events: Record<string, (data: unknown, ctx: unknown) => unknown> = {};
+  const timers: Array<{ at: number; fn: () => void }> = [];
+  let clock = 1_000_000;
+  const flush = async (): Promise<void> => {
+    for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  };
+  const advance = async (ms: number): Promise<void> => {
+    const target = clock + ms;
+    for (;;) {
+      await flush();
+      timers.sort((a, b) => a.at - b.at);
+      const next = timers.find((timer) => timer.at <= target);
+      if (next === undefined) break;
+      timers.splice(timers.indexOf(next), 1);
+      clock = Math.max(clock, next.at);
+      next.fn();
+    }
+    clock = target;
+    await flush();
+  };
+  const savedFetch = globalThis.fetch;
+  const status: Array<string | undefined> = [];
+  const calls = new Map<string, number>();
+  let oldId = "";
+  let releaseOld: ((r: Response) => void) | undefined;
+  try {
+    activate(
+      {
+        registerProvider: () => {},
+        registerCommand: () => {},
+        on: (event: string, fn: (data: unknown, ctx: unknown) => unknown) => {
+          events[event] = fn;
+        },
+      } as never,
+      { setTimer: (fn, ms) => timers.push({ at: clock + ms, fn }), now: () => clock },
+    );
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("account-context")) {
+        return jsonResponse({ data: { quota: { remaining: 100, exceeded: false } } });
+      }
+      if (url.includes("/user/billings/")) {
+        const id = url.split("/turns/")[1]!.split("/")[0]!;
+        calls.set(id, (calls.get(id) ?? 0) + 1);
+        if (id === oldId) {
+          return await new Promise<Response>((resolve) => {
+            releaseOld = (r) => resolve(r);
+          });
+        }
+        return jsonResponse({ data: { transaction_amount: -2 } });
+      }
+      throw new Error(`unexpected url: ${url}`);
+    }) as typeof fetch;
+    const sessionId = "poll-race";
+    const desktopUuid = normalizeDesktopSessionUuid(sessionId);
+    const ctx = {
+      model: { provider: "qwenwork" },
+      sessionManager: { getSessionId: () => sessionId },
+      ui: { setStatus: (_id: string, text?: string) => void status.push(text) },
+      modelRegistry: { getApiKeyForProvider: async () => "T1" },
+    };
+    events.session_start!(undefined, ctx);
+    await advance(0);
+    oldId = turnTransportContext(desktopUuid).requestId;
+    events.agent_settled!(undefined, ctx);
+    await advance(5_000);
+    assert.ok(releaseOld, "旧轮应已发起账单请求");
+    beginTurn(desktopUuid);
+    events.agent_settled!(undefined, ctx);
+    await advance(5_000);
+    assert.ok(status.some((s) => s?.includes("上轮 \u001b[33m-2.00")), `新轮应显示 -2.00：${JSON.stringify(status)}`);
+    releaseOld!(jsonResponse({ data: { transaction_amount: -1 } }));
+    await advance(200_000);
+    assert.ok(status.at(-1)?.includes("上轮 \u001b[33m-2.00"), `旧轮不得覆盖新轮：${JSON.stringify(status.at(-1))}`);
+    assert.equal(calls.get(oldId), 1, `旧轮应停止轮询，实际请求 ${calls.get(oldId)} 次`);
   } finally {
     globalThis.fetch = savedFetch;
   }

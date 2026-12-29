@@ -24,10 +24,14 @@ export const SITE = {
   origin: "https://qwenwork.cn",
   clientId: "e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb",
   redirectUri: "qwenwork-cn://",
-  appVersion: "2.9.2",
-  appBuild: "26122405",
-  appReleaseVersion: "2.9.2-26122405",
-  appMode: "general",
+  appVersion: "2.10.0",
+  appBuild: "26122901",
+  appReleaseVersion: "2.10.0-26122901",
+  appMode: "standard",
+  /** 协议取自 Windows 官方客户端，三个平台相关头固定发 Windows 取值 */
+  platform: "win32",
+  arch: "x64",
+  deviceType: "windows",
 } as const;
 
 /** 网关端点（与 DSH qwenwork-connect 插件同源事实） */
@@ -58,19 +62,6 @@ function envInt(name: string, fallback: number): number {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
 }
 
-function inferDeviceType(): string {
-  switch (process.platform) {
-    case "win32":
-      return "windows";
-    case "darwin":
-      return "macos";
-    case "linux":
-      return "linux";
-    default:
-      return "unknown";
-  }
-}
-
 export const CONFIG = {
   /** 覆盖网关地址（联调 / 走代理时用） */
   gateway: (env("QWENWORK_GATEWAY") ?? SITE.gateway).replace(/\/+$/, ""),
@@ -81,7 +72,7 @@ export const CONFIG = {
   /** 强制某些模型走某种协议：`id=openai-responses,id2=anthropic-messages` */
   protocolOverride: env("QWENWORK_PROTOCOL_OVERRIDE"),
   /** x-mm-device-type 头 */
-  deviceType: env("QWENWORK_DEVICE_TYPE") ?? inferDeviceType(),
+  deviceType: env("QWENWORK_DEVICE_TYPE") ?? SITE.deviceType,
   /** 会话级 T2 缓存条数上限（pi-web 单进程承载多会话，必须有界） */
   maxCachedSessions: envInt("QWENWORK_MAX_CACHED_SESSIONS", 64),
   requestTimeoutMs: envInt("QWENWORK_TIMEOUT_MS", 30_000),

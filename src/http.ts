@@ -133,12 +133,13 @@ export function resolveExpiryMs(sources: unknown[], jwtExpSeconds?: number | nul
 export function gatewayHeaders(options: { token?: string; json?: boolean } = {}): Record<string, string> {
   const headers: Record<string, string> = {
     Accept: "application/json",
-    "User-Agent": `qwenwork/${SITE.appVersion}`,
+    "User-Agent": `qoderwork/${SITE.appVersion}`,
     "X-QwenWork-Version": SITE.appVersion,
     "X-QwenWork-Release-Version": SITE.appReleaseVersion,
     "X-QwenWork-Build": SITE.appBuild,
-    "X-QwenWork-Platform": process.platform,
-    "X-QwenWork-Arch": process.arch,
+    // 协议取自 Windows 官方客户端，固定 Windows 取值，不随宿主系统变化
+    "X-QwenWork-Platform": SITE.platform,
+    "X-QwenWork-Arch": SITE.arch,
     "X-QwenWork-Channel": "stable",
     "X-QwenWork-App-Mode": SITE.appMode,
   };

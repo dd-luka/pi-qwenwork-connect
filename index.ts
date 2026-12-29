@@ -8,7 +8,7 @@
 import { cachedModels, fetchCatalog, resetCatalogCache, toProviderModels } from "./src/catalog.ts";
 import { CONFIG, PROVIDER_ID, log } from "./src/config.ts";
 import { QwenError, redact } from "./src/http.ts";
-import { acquireT2, clearT2Cache, drainTurnRequestIds, normalizeDesktopSessionUuid, t2CacheStats } from "./src/maas.ts";
+import { acquireT2, beginTurn, clearT2Cache, drainTurnRequestIds, normalizeDesktopSessionUuid, t2CacheStats } from "./src/maas.ts";
 import { exchangePat, loginWithDeviceCode, refreshT1 } from "./src/auth.ts";
 import { hintFirstRun } from "./src/first-run.ts";
 import { fetchBalance } from "./src/balance.ts";
@@ -156,6 +156,8 @@ export default function activate(pi: ExtensionAPI, deps: ActivateDeps = {}): voi
   // 上轮真实消耗走按轮账本 details，按时间表有界重试直到结算齐或到上限，
   // 401/403/429 暂停该会话 60s（对齐 DSH 防限流口径）。
   const balanceState = new Map<string, { remaining: number; exceeded: boolean; turnCredits: number | null }>();
+  /** 每个会话当前最新一轮的 turnId；旧轮轮询据此丢弃自己的结果 */
+  const activeTurnId = new Map<string, string>();
   const billingPausedUntil = new Map<string, number>();
   const prune = <T>(map: Map<string, T>): void => {
     while (map.size > CONFIG.maxCachedSessions) {
@@ -178,6 +180,7 @@ export default function activate(pi: ExtensionAPI, deps: ActivateDeps = {}): voi
     const sid = sessionIdOf(ctx);
     if ((ctx.model as { provider?: string } | undefined)?.provider !== PROVIDER_ID) {
       balanceState.delete(sid);
+      activeTurnId.delete(sid);
       return putBalance(ctx);
     }
     readT1(ctx)
@@ -204,6 +207,9 @@ export default function activate(pi: ExtensionAPI, deps: ActivateDeps = {}): voi
     const desktopUuid = normalizeDesktopSessionUuid(sid);
     const ids = drainTurnRequestIds(desktopUuid);
     if (ids.length === 0) return;
+    const turnId = ids[ids.length - 1]!;
+    activeTurnId.set(sid, turnId);
+    prune(activeTurnId);
     const state = balanceState.get(sid);
     if (state !== undefined) state.turnCredits = null; // 「上轮」已变成这一次，旧数字作废
     readT1(ctx)
@@ -212,6 +218,7 @@ export default function activate(pi: ExtensionAPI, deps: ActivateDeps = {}): voi
         let pending = ids;
         let attempt = 0;
         const runRound = async (): Promise<void> => {
+          if (activeTurnId.get(sid) !== turnId) return; // 已开新一轮，旧轮作废
           // 暂停中跳过这一轮，但保留 id，下个时间点再试；全部结算即提前结束
           if (now() >= (billingPausedUntil.get(sid) ?? 0)) {
             const results: PromiseSettledResult<{ id: string; credits: number | null }>[] = [];
@@ -242,6 +249,7 @@ export default function activate(pi: ExtensionAPI, deps: ActivateDeps = {}): voi
               prune(billingPausedUntil);
             }
             pending = pending.filter((id) => !settled.has(id));
+            if (activeTurnId.get(sid) !== turnId) return; // await 期间已开新一轮
             const st = balanceState.get(sid);
             if (settled.size > 0 && st !== undefined) {
               st.turnCredits = [...settled.values()].reduce((a, b) => a + b, 0);
@@ -258,6 +266,10 @@ export default function activate(pi: ExtensionAPI, deps: ActivateDeps = {}): voi
       .catch((error) => log("billing", describeError(error)));
   };
   pi.on?.("session_start", (_data: unknown, ctx: ExtensionContext) => refreshBalance(ctx));
+  pi.on?.("before_agent_start", (_data: unknown, ctx: ExtensionContext) => {
+    if ((ctx.model as { provider?: string } | undefined)?.provider !== PROVIDER_ID) return;
+    beginTurn(sessionIdOf(ctx));
+  });
   pi.on?.("model_select", (_data: unknown, ctx: ExtensionContext) => refreshBalance(ctx));
   pi.on?.("agent_settled", (_data: unknown, ctx: ExtensionContext) => {
     if ((ctx.model as { provider?: string } | undefined)?.provider !== PROVIDER_ID) return;

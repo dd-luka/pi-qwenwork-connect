@@ -81,6 +81,8 @@ docker restart pi-web
 
 **单次对话的 `usage` 消耗数据是按模型倍率折算的估算千问积分（credits），不是美元计价，也不等于实际扣费。** 模型列表里的 `cost` 是按倍率换算的积分/百万 token（基准 x1 = 输入 200 / 输出 800 / 缓存读 4，缓存写暂按输入价），pi 用它估算每条消息的 `usage.cost`；真实扣费以千问办公账单为准。模型名后的 `x 1.00` 等也只是消耗倍率，不是价格。
 
+**已知偏差：疑似忙闲时折扣。** 2026-12-29 实测：18:44 与 19:03（CST）按上述基准价精确匹配；23:16 之后的受控请求与账本对比恰好是 **半价**（deepseek-flash 实测折合输入 10 / 输出 40 / 缓存读 0.2 每百万 token），`qwen3.8-flash` 同时间点也接近半价，但 `pro` / `glm-5.4` 对不上线性倍率，不排除模型单独定价。折扣起止时段、是否每日重复、是否所有模型生效都**尚未确认**；确认前估算按全价计算，夜间会偏高约 1 倍，请以账本返回的积分为准。复查方法：用无缓存的固定长度小请求记录 `usage` 与 `/details` 的 `transaction_amount`，不同整点各采一次并对比基准价。
+
 计费查询策略：
 
 - 轮次结束后从该时刻起按 **5s → 30s → 60s → 120s** 有界重试账单详情；全部请求 id 结算后立即停止，普通短轮次通常只查一次（实测简单单请求约 2 秒结算）。
@@ -96,7 +98,7 @@ docker restart pi-web
 | `QWENWORK_PAT` | 空 | 免浏览器登录的个人访问令牌 |
 | `QWENWORK_BASE_SUFFIX` | 空 | 追加到 mint 返回的 MaaS base_url |
 | `QWENWORK_PROTOCOL_OVERRIDE` | 空 | `id=anthropic-messages,...` 强制某些模型走原生协议 |
-| `QWENWORK_DEVICE_TYPE` | 按平台推断 | `x-mm-device-type` 头 |
+| `QWENWORK_DEVICE_TYPE` | `windows` | `x-mm-device-type` 头（默认伪装 Windows 客户端） |
 | `QWENWORK_MAX_CACHED_SESSIONS` | 64 | 会话级缓存条数上限（T2 与积分状态） |
 | `QWENWORK_TIMEOUT_MS` | 30000 | 普通请求 / 目录 / 设备码轮询超时 |
 | `QWENWORK_LOGIN_TIMEOUT_MS` / `QWENWORK_LOGIN_POLL_MS` | 300000 / 2000 | 设备码整体等待 / 轮询间隔 |

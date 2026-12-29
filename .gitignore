@@ -4,3 +4,4 @@ __pycache__/
 *.log
 .qwenwork-cache.json
 .DS_Store
+docs/

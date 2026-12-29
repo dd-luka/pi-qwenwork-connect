@@ -61,7 +61,7 @@ createServer(async (req, res) => {
       path,
       auth,
       session,
-      requestSet: req.headers["x-mm-request-set"] ?? null,
+      traceId: req.headers["x-mm-client-trace-id"] ?? null,
       model: payload.model,
       stream: payload.stream === true,
       messages: payload.messages?.length ?? 0,

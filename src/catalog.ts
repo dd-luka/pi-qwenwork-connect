@@ -137,7 +137,8 @@ export function modelDisplayName(model: Pick<CatalogModel, "name" | "billingRate
 export function toProviderModels(models: CatalogModel[]): ProviderModelConfig[] {
   return models.map((model, index) => {
     // MaaS 按积分计费：model.cost 单位是积分/百万 token（pi 按此算 usage.cost.total），
-    // 基准倍率 x1.00 = 输入 200 / 输出 800 / 缓存读 4（实测 deepseek-flash 31 条账本）。
+    // 基准倍率 x1.00 = 输入 200 / 输出 800 / 缓存读 4（实测 deepseek-flash 31 条账本；
+    // 注意忙闲时可能再打折，夜间实测曾整体降为一半）。
     // shortcut: cacheWrite 无实测样本按输入价计，拿到带 cacheWrite 的账本后校准
     const rate = model.billingRate ?? 0;
     return {
