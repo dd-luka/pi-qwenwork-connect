@@ -1,0 +1,319 @@
+/**
+ * T2（MaaS 短期访问令牌）代理：每个 pi 会话对应一个千问「桌面会话」。
+ *
+ * 协议（取自千问办公桌面端）：
+ *   POST {gateway}/api/desktop-sessions      Authorization: Bearer T1  body { session_id }
+ *        → { access_token, session_id, base_url, expires_at_ms, ttl_ms }
+ *   POST {maasBase}/v1/access-tokens/exchange Authorization: Bearer T2  body { ttl_ms }
+ *        → { access_token, expires_at }
+ *
+ * 状态放在进程内的有界 Map 里，按 desktop 会话 UUID 分键：pi-web 是单进程多会话，
+ * 任何全局可变量都会串会话。
+ */
+
+import crypto from "node:crypto";
+
+import { CONFIG, PATHS } from "./config.ts";
+import {
+  QwenError,
+  asNonEmptyString,
+  gatewayHeaders,
+  isRecord,
+  pickString,
+  redact,
+  requestJson,
+  resolveExpiryMs,
+} from "./http.ts";
+import type { FetchLike } from "./types.ts";
+
+export interface T2Credential {
+  access: string;
+  /** 已剥掉尾部 /v1 的 MaaS 根地址 */
+  baseUrl: string;
+  sessionId: string;
+  expiresAtMs: number | null;
+  ttlMs: number | null;
+  credentialId: string;
+  mintedAt: number;
+}
+
+interface CacheEntry {
+  credential: T2Credential;
+  /** 轮换失败后的静默期，期间沿用旧令牌 */
+  retryAfterMs?: number;
+}
+
+const cache = new Map<string, CacheEntry>();
+const flights = new Map<string, Promise<T2Credential>>();
+let lastIdentity: string | null = null;
+
+export function credentialIdOf(token: string): string {
+  return crypto.createHash("sha256").update(token).digest("hex").slice(0, 16);
+}
+
+export function sha256Hex(value: string): string {
+  return crypto.createHash("sha256").update(value).digest("hex");
+}
+
+/**
+ * pi 的会话 id 不是 UUID（形状随版本变），且可能带 Windows 路径式的反斜杠；
+ * 稳定派生成 v5 形状的 UUID，服务端才能把它当会话标识去重（重连不重复开会话）。
+ */
+export function normalizeDesktopSessionUuid(raw: string | undefined | null): string {
+  const id = asNonEmptyString(raw) ?? "__default__";
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
+    return id.toLowerCase();
+  }
+  const hex = sha256Hex(`qwenwork-connect:session:${id}`).slice(0, 32).split("");
+  hex[12] = "5";
+  const variant = Number.parseInt(hex[16]!, 16);
+  hex[16] = ((variant & 0b0011) | 0b1000).toString(16).padStart(1, "0");
+  const s = hex.join("");
+  return `${s.slice(0, 8)}-${s.slice(8, 12)}-${s.slice(12, 16)}-${s.slice(16, 20)}-${s.slice(20, 32)}`;
+}
+
+/** MaaS 根地址：剥掉尾部 /v1，由具体协议实现再拼自己的路径 */
+export function normalizeMaasBaseUrl(value: unknown): string {
+  let url = asNonEmptyString(value) ?? "";
+  url = url.replace(/\/+$/, "");
+  if (/\/v1$/i.test(url)) url = url.slice(0, -3).replace(/\/+$/, "");
+  return url + CONFIG.baseSuffix;
+}
+
+/** 提前 ttl/2 轮换（无 ttl 时 10 分钟），避开令牌边界 */
+export function computeRefreshLeadMs(ttlMs: number | null | undefined): number {
+  return ttlMs !== null && ttlMs !== undefined && ttlMs > 0
+    ? Math.floor(ttlMs / 2)
+    : 600_000;
+}
+
+function isUsable(entry: CacheEntry, now = Date.now()): boolean {
+  const { credential, retryAfterMs } = entry;
+  if (retryAfterMs !== undefined && retryAfterMs > now) return true; // 静默期内沿用旧令牌
+  const lead = computeRefreshLeadMs(credential.ttlMs);
+  if (credential.expiresAtMs === null) return true;
+  return credential.expiresAtMs - lead > now;
+}
+
+function prune(): void {
+  while (cache.size > CONFIG.maxCachedSessions) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+}
+
+async function mintT2(params: {
+  t1: string;
+  sessionId: string;
+  signal?: AbortSignal;
+  fetchImpl?: FetchLike;
+}): Promise<T2Credential> {
+  const { data } = await requestJson<unknown>(
+    "开桌面会话",
+    `${CONFIG.gateway}${PATHS.desktopSessions}`,
+    {
+      method: "POST",
+      headers: gatewayHeaders({ token: params.t1, json: true }),
+      body: JSON.stringify({ session_id: params.sessionId }),
+    },
+    { fetchImpl: params.fetchImpl, signal: params.signal },
+  );
+  const root = isRecord(data) ? data : {};
+  const access = pickString(root, "access_token", "token");
+  if (access === null) {
+    throw new QwenError("mint_failed", `开桌面会话失败：响应缺少 access_token。${redact(root.error ?? root, 200)}`);
+  }
+  const returnedSession = pickString(root, "session_id", "sessionId");
+  if (returnedSession !== null && returnedSession !== params.sessionId) {
+    throw new QwenError(
+      "mint_failed",
+      `开桌面会话失败：服务端返回的 session_id 与请求不一致（${redact(returnedSession, 64)}）。`,
+    );
+  }
+  const baseUrl = normalizeMaasBaseUrl(root.base_url ?? root.baseUrl);
+  if (baseUrl === "") {
+    throw new QwenError("mint_failed", "开桌面会话失败：响应缺少 base_url。");
+  }
+  const ttlRaw = root.ttl_ms ?? root.ttlMs;
+  const ttlMs = typeof ttlRaw === "number" && Number.isFinite(ttlRaw) && ttlRaw > 0 ? ttlRaw : null;
+  return {
+    access,
+    baseUrl,
+    sessionId: params.sessionId,
+    expiresAtMs: resolveExpiryMs([root]),
+    ttlMs,
+    credentialId: credentialIdOf(access),
+    mintedAt: Date.now(),
+  };
+}
+
+/** 用旧 T2 换短期新 T2；401 视为被拒（要重新 mint），其它失败进入静默期并沿用旧令牌 */
+async function rotateT2(params: {
+  previous: T2Credential;
+  signal?: AbortSignal;
+  fetchImpl?: FetchLike;
+}): Promise<T2Credential> {
+  const { data } = await requestJson<unknown>(
+    "MaaS 令牌轮换",
+    `${params.previous.baseUrl}${PATHS.accessTokenExchange}`,
+    {
+      method: "POST",
+      headers: {
+        ...gatewayHeaders({ token: params.previous.access }),
+        Accept: "application/json",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ ttl_ms: params.previous.ttlMs ?? undefined }),
+    },
+    { fetchImpl: params.fetchImpl, signal: params.signal },
+  ).catch((error: unknown) => {
+    if (error instanceof QwenError && error.status === 401) {
+      throw new QwenError("mint_failed", "MaaS 令牌轮换被拒（401），将重新开会话。", { cause: error });
+    }
+    throw error;
+  });
+
+  const root = isRecord(data) ? data : {};
+  const access = pickString(root, "access_token", "token");
+  if (access === null) throw new QwenError("mint_failed", "MaaS 轮换响应缺少 access_token。");
+  return {
+    ...params.previous,
+    access,
+    expiresAtMs: resolveExpiryMs([root]) ?? params.previous.expiresAtMs,
+    credentialId: credentialIdOf(access),
+  };
+}
+
+/**
+ * 取该会话可用的 T2：命中缓存直接用；到轮换窗口先试轮换；没有则 mint。
+ * 并发同会话只发一次 mint（singleflight）。
+ */
+export async function acquireT2(params: {
+  t1: string;
+  /** pi 的会话 id，形状不定，内部派生成桌面会话 UUID */
+  sessionId?: string;
+  /** true = 跳过缓存强制重开会话（推理 401 重试时用） */
+  refresh?: boolean;
+  signal?: AbortSignal;
+  fetchImpl?: FetchLike;
+  now?: number;
+}): Promise<T2Credential> {
+  const desktopUuid = normalizeDesktopSessionUuid(params.sessionId);
+  const identity = credentialIdOf(params.t1);
+  if (lastIdentity !== null && lastIdentity !== identity) {
+    // 换账号 / T1 重登录：旧 T2 不再可信
+    cache.clear();
+    flights.clear();
+  }
+  lastIdentity = identity;
+
+  const force = params.refresh === true;
+  const existing = force ? undefined : cache.get(desktopUuid);
+  if (existing !== undefined && isUsable(existing, params.now)) return existing.credential;
+
+  const inFlight = force ? undefined : flights.get(desktopUuid);
+  if (inFlight !== undefined) return inFlight;
+
+  const flight = (async (): Promise<T2Credential> => {
+    if (existing !== undefined && asNonEmptyString(existing.credential.access) !== null) {
+      try {
+        const rotated = await rotateT2({
+          previous: existing.credential,
+          signal: params.signal,
+          fetchImpl: params.fetchImpl,
+        });
+        cache.delete(desktopUuid);
+        cache.set(desktopUuid, { credential: rotated });
+        prune();
+        return rotated;
+      } catch (error) {
+        if (error instanceof QwenError && error.code === "mint_failed") {
+          cache.delete(desktopUuid);
+        } else {
+          // 轮换临时故障：沿用旧令牌并静默 30 秒，别把请求打死
+          cache.set(desktopUuid, { credential: existing.credential, retryAfterMs: Date.now() + 30_000 });
+          if (isUsable({ credential: existing.credential }, params.now)) return existing.credential;
+        }
+      }
+    }
+    const minted = await mintT2({
+      t1: params.t1,
+      sessionId: desktopUuid,
+      signal: params.signal,
+      fetchImpl: params.fetchImpl,
+    });
+    cache.delete(desktopUuid);
+    cache.set(desktopUuid, { credential: minted });
+    prune();
+    return minted;
+  })();
+
+  flights.set(desktopUuid, flight);
+  try {
+    return await flight;
+  } finally {
+    flights.delete(desktopUuid);
+  }
+}
+
+/** 推理 401/403：作废该会话那条 T2，下次请求重开 */
+export function invalidateT2(sessionId?: string): void {
+  cache.delete(normalizeDesktopSessionUuid(sessionId));
+}
+
+export function clearT2Cache(): void {
+  cache.clear();
+  flights.clear();
+  lastIdentity = null;
+}
+
+export function t2CacheStats(): { sessions: number; identity: string | null } {
+  return { sessions: cache.size, identity: lastIdentity };
+}
+
+let requestCounter = 0;
+
+/** 同一轮请求复用一组关联 id（服务端排障用）；形状按桌面端 */
+export function turnTransportContext(sessionId: string): {
+  requestId: string;
+  requestSetId: string;
+  traceId: string;
+} {
+  const hex = sha256Hex(`qwenwork-connect:request:${sessionId}:${requestCounter++}`);
+  const uuid = (source: string, version: string): string => {
+    const chars = source.split("");
+    chars[12] = version;
+    const variant = Number.parseInt(chars[16]!, 16);
+    chars[16] = ((variant & 0b0011) | 0b1000).toString(16).padStart(1, "0");
+    const joined = chars.join("");
+    return `${joined.slice(0, 8)}-${joined.slice(8, 12)}-${joined.slice(12, 16)}-${joined.slice(16, 20)}-${joined.slice(20, 32)}`;
+  };
+  return {
+    requestId: uuid(hex.slice(0, 32), "4"),
+    requestSetId: uuid(sha256Hex(`qwenwork-connect:request-set:${hex.slice(0, 32)}`).slice(0, 32), "4"),
+    traceId: sha256Hex(`qwenwork-connect:trace:${hex.slice(0, 32)}`).slice(0, 32),
+  };
+}
+
+/** MaaS 推理头（Authorization 由 pi-ai 按 apiKey 自己加，这里不碰） */
+export function maasHeaders(params: {
+  sessionId: string;
+  requestId: string;
+  requestSetId: string;
+  traceId: string;
+  taskType?: string;
+  accept?: string;
+}): Record<string, string> {
+  const headers: Record<string, string> = {
+    Accept: params.accept ?? "text/event-stream",
+    "x-session-id": params.sessionId,
+    "x-mm-client-request-id": params.requestId,
+    "x-mm-client-request-source": "qwenwork_desktop",
+    "x-mm-client-trace-id": params.traceId,
+    "x-mm-request-set": params.requestSetId,
+    "x-mm-device-type": CONFIG.deviceType,
+  };
+  if (params.taskType !== undefined) headers["x-mm-client-request-task-type"] = params.taskType;
+  return headers;
+}

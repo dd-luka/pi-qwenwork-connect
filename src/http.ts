@@ -1,0 +1,230 @@
+/**
+ * 网关 HTTP 基础层：统一超时、错误分类、密钥脱敏、客户端标识头。
+ */
+
+import { CONFIG, SITE } from "./config.ts";
+import type { FetchLike } from "./types.ts";
+
+export type QwenErrorCode =
+  | "not_authenticated"
+  | "login_timeout"
+  | "login_denied"
+  | "pat_invalid"
+  | "refresh_rejected"
+  | "mint_failed"
+  | "quota"
+  | "rate_limited"
+  | "upstream"
+  | "network"
+  | "schema_invalid"
+  | "aborted";
+
+export class QwenError extends Error {
+  readonly code: QwenErrorCode;
+  readonly status?: number;
+  readonly retryable: boolean;
+  /** 是否应当作废 T1（401 出现在网关侧） */
+  readonly t1Invalid: boolean;
+  /** 是否应当作废被拒的那条 T2 */
+  readonly t2Invalid: boolean;
+
+  constructor(
+    code: QwenErrorCode,
+    message: string,
+    extra: {
+      status?: number;
+      retryable?: boolean;
+      t1Invalid?: boolean;
+      t2Invalid?: boolean;
+      cause?: unknown;
+    } = {},
+  ) {
+    super(message);
+    this.name = "QwenError";
+    this.code = code;
+    this.status = extra.status;
+    this.retryable = extra.retryable ?? false;
+    this.t1Invalid = extra.t1Invalid ?? false;
+    this.t2Invalid = extra.t2Invalid ?? false;
+    if (extra.cause !== undefined) (this as { cause?: unknown }).cause = extra.cause;
+  }
+}
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function asNonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.trim() !== "" ? value.trim() : null;
+}
+
+/** 顶层或 data 里取第一个非空字符串 */
+export function pickString(record: Record<string, unknown>, ...keys: string[]): string | null {
+  const inner = isRecord(record.data) ? record.data : null;
+  for (const key of keys) {
+    const direct = asNonEmptyString(record[key]);
+    if (direct !== null) return direct;
+    if (inner !== null) {
+      const nested = asNonEmptyString(inner[key]);
+      if (nested !== null) return nested;
+    }
+  }
+  return null;
+}
+
+const SECRET_RE =
+  /(eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+)|\bBearer\s+[A-Za-z0-9._~+/-]{12,}=*|\b(dt|pat|tok|access_token|refresh_token)[_-][A-Za-z0-9_-]{8,}/gi;
+
+/** 日志/错误文本里绝不出现完整令牌 */
+export function redact(value: unknown, maxBytes = 400): string {
+  const text =
+    typeof value === "string" ? value : value instanceof Error ? value.message : String(value);
+  return text.replace(SECRET_RE, "[redacted]").slice(0, maxBytes).replace(/\s+/g, " ").trim();
+}
+
+/** 解 JWT 的 exp（秒），失败返回 null */
+export function jwtExpirySeconds(token: string): number | null {
+  const parts = token.split(".");
+  if (parts.length < 2) return null;
+  try {
+    const claims = JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8")) as unknown;
+    if (!isRecord(claims)) return null;
+    const exp = claims.exp;
+    return typeof exp === "number" && Number.isFinite(exp) && exp > 0 ? exp : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 取 epoch 毫秒：绝对时间优先，其次相对秒数，最后 JWT exp */
+export function resolveExpiryMs(sources: unknown[], jwtExpSeconds?: number | null): number | null {
+  const now = Date.now();
+  for (const source of sources) {
+    if (!isRecord(source)) continue;
+    for (const key of ["expires_at_ms", "expiresAtMs"]) {
+      const ms = source[key];
+      if (typeof ms === "number" && Number.isFinite(ms) && ms > 1e11) return Math.floor(ms);
+    }
+    for (const key of ["expires_at", "expiresAt"]) {
+      const value = source[key];
+      if (typeof value === "number" && Number.isFinite(value) && value > 1e9) {
+        return value > 1e12 ? Math.floor(value) : Math.floor(value * 1000);
+      }
+      const iso = asNonEmptyString(value);
+      if (iso !== null) {
+        const parsed = Date.parse(iso);
+        if (Number.isFinite(parsed)) return parsed;
+      }
+    }
+    for (const key of ["expires_in", "expiresIn", "ttl_ms", "ttlMs"]) {
+      const value = source[key];
+      const seconds =
+        typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+      if (seconds !== undefined) {
+        return now + (key.startsWith("ttl") ? seconds : seconds * 1000);
+      }
+    }
+  }
+  if (jwtExpSeconds !== undefined && jwtExpSeconds !== null) return jwtExpSeconds * 1000;
+  return null;
+}
+
+/** 提前 60 秒视为过期，避开边界竞态 */
+export const EXPIRY_SAFETY_MS = 60_000;
+
+export function isExpired(expiresAtMs: number | null | undefined, now = Date.now()): boolean {
+  if (typeof expiresAtMs !== "number" || !Number.isFinite(expiresAtMs)) return false;
+  return expiresAtMs - EXPIRY_SAFETY_MS <= now;
+}
+
+/** 网关侧客户端标识（缺版本头会被网关拒绝） */
+export function gatewayHeaders(options: { token?: string; json?: boolean } = {}): Record<string, string> {
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    "User-Agent": `qwenwork/${SITE.appVersion}`,
+    "X-QwenWork-Version": SITE.appVersion,
+    "X-QwenWork-Release-Version": SITE.appReleaseVersion,
+    "X-QwenWork-Build": SITE.appBuild,
+    "X-QwenWork-Platform": process.platform,
+    "X-QwenWork-Arch": process.arch,
+    "X-QwenWork-Channel": "stable",
+    "X-QwenWork-App-Mode": SITE.appMode,
+  };
+  if (options.json) headers["Content-Type"] = "application/json";
+  if (options.token) headers.Authorization = `Bearer ${options.token}`;
+  return headers;
+}
+
+export interface JsonResult<T = unknown> {
+  status: number;
+  data: T;
+  raw: string;
+}
+
+/** JSON 请求：超时 / 中止 / 非 2xx 都归一为 QwenError（不泄露响应里的令牌） */
+export async function requestJson<T = unknown>(
+  label: string,
+  url: string,
+  init: RequestInit,
+  options: {
+    fetchImpl?: FetchLike;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    /** 这些状态码归到指定错误码（用于 PAT/refresh 的语义化提示） */
+    clientErrorCodes?: Record<number, QwenErrorCode>;
+  } = {},
+): Promise<JsonResult<T>> {
+  const timeoutMs = options.timeoutMs ?? CONFIG.requestTimeoutMs;
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(new DOMException(`${label} 超时（${timeoutMs}ms）`, "TimeoutError")),
+    timeoutMs,
+  );
+  const onAbort = () => controller.abort(options.signal?.reason);
+  options.signal?.addEventListener("abort", onAbort, { once: true });
+
+  let response: Response;
+  let text = "";
+  try {
+    const activeFetch: FetchLike = options.fetchImpl ?? globalThis.fetch;
+    response = await activeFetch(url, { ...init, signal: controller.signal });
+    text = await response.text();
+  } catch (error) {
+    if (options.signal?.aborted) {
+      throw new QwenError("aborted", `${label} 已取消`, { cause: error });
+    }
+    throw new QwenError("network", `${label} 网络失败：${redact(error, 200)}`, {
+      retryable: true,
+      cause: error,
+    });
+  } finally {
+    clearTimeout(timer);
+    options.signal?.removeEventListener("abort", onAbort);
+  }
+
+  if (!response.ok) {
+    const mapped = options.clientErrorCodes?.[response.status];
+    const code: QwenErrorCode =
+      mapped ??
+      (response.status === 401 || response.status === 403
+        ? "refresh_rejected"
+        : response.status === 429
+          ? "rate_limited"
+          : response.status >= 500
+            ? "upstream"
+            : "schema_invalid");
+    throw new QwenError(code, `${label} HTTP ${response.status}：${redact(text) || response.statusText}`, {
+      status: response.status,
+      retryable: response.status === 429 || response.status >= 500,
+      t1Invalid: response.status === 401,
+    });
+  }
+
+  try {
+    return { status: response.status, data: JSON.parse(text) as T, raw: text };
+  } catch (error) {
+    throw new QwenError("schema_invalid", `${label} 响应不是合法 JSON：${redact(text, 160)}`, {
+      cause: error,
+    });
+  }
+}
