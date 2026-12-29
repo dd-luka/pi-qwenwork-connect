@@ -39,9 +39,12 @@ s = io.open(p, encoding="utf-8").read()
 if 'id="qwenwork"' in s:
     print("sprite: 已经有 qwenwork symbol，跳过")
 else:
+    # 用 xlink:href 而不是裸 href：Safari/iOS 只认前者，Chrome 两个都认
+    if 'xmlns:xlink' not in s.split('>')[0]:
+        s = s.replace('<svg xmlns=', '<svg xmlns:xlink="http://www.w3.org/1999/xlink" xmlns=', 1)
     sym = ('\\n  <!-- 千问办公官方图标，内嵌 PNG 以保住品牌绿 -->\\n'
            '  <symbol id="qwenwork" viewBox="0 0 256 256">'
-           '<image width="256" height="256" href="data:image/png;base64,' + png + '"/></symbol>\\n')
+           '<image width="256" height="256" xlink:href="data:image/png;base64,' + png + '"/></symbol>\\n')
     i = s.rindex("</svg>")
     io.open(p, "w", encoding="utf-8").write(s[:i] + sym + s[i:])
     print("sprite: 已加 qwenwork symbol（%d -> %d 字节）" % (len(s), len(s) + len(sym)))
