@@ -137,6 +137,33 @@ curl -s -u "pi:$PI_WEB_PASSWORD" -H "$O" -H 'content-type: application/json' -X 
 
 跑完 `curl $B/api/agent/running` 应为 `"runningSessionIds":[]`；回复文本可在容器内 `/home/node/.pi/agent/sessions/--<cwd>--/<时间戳>_<sessionId>.jsonl` 里核对。
 
+## 模型供应商图标（pi-web 的模型页）
+
+pi-web 在「设置 › 模型」的 provider 列表和模型选择处会画一个图标，认不出的 provider 退化成方框里的首字母（我们这边是个 `Q`）。这个图标**扩展声明不了**，原因在宿主侧：
+
+- pi 的 `ProviderConfig` 里没有 logo/icon 字段（`@earendil-works/pi-coding-agent` 的 `dist/core/extensions/types.d.ts`，字段只有 `name`/`baseUrl`/`apiKey`/`api`/`models`/`oauth`/`headers` 等）；
+- pi-web 的 `components/ProviderIcon.tsx` 里 `PROVIDER_ICONS` 是一张写死的常量表，`{ providerId: { symbol, color } }`，symbol 指向 `public/provider-icons.svg` 里的 `<symbol id>`；这张表编译进了客户端 chunk（`/app/.next/static/chunks/app/page-<hash>.js`）。
+
+所以只能给部署补两个只读挂载。仓库里带了做这件事的脚本和素材：
+
+- `assets/qwenwork-256.png` —— 千问办公的官方图标，从本机桌面端 `QwenWorkCN\<版本>\resources\window-icon.ico` 的 256px 帧里取的（商标归阿里所有，只用于本地识别）。
+- `tools/pi-web-icon.sh` —— 从容器里抄出 sprite 和 chunk，加一个 `qwenwork` symbol（内嵌上面那张 PNG，保住品牌绿）+ 往 `PROVIDER_ICONS` 里插一条 `qwenwork:{symbol:"qwenwork",color:!0}`，最后打印要加的两行挂载。
+
+在跑 pi-web 容器的那台机器上：
+
+```bash
+tools/pi-web-icon.sh pi-web /opt/pi-web/brand
+```
+
+把脚本输出的两行加进 compose 的 `volumes`，再 `docker compose up -d`：
+
+```yaml
+    volumes:
+      - /opt/pi-web/brand/provider-icons.svg:/app/public/provider-icons.svg:ro
+      - /opt/pi-web/brand/page.patched.js:/app/.next/static/chunks/app/page-<hash>.js:ro
+```
+
+注意两点：**pi-web 升级后 chunk 的哈希名会变**，挂载会指到一个不存在的旧文件（图标退回 `Q`），重跑一次脚本就行；另外别把 provider id 改成 `qwen` 去蹭 pi-web 自带的那个 Qwen 图标——`qwen` 是官方 DashScope provider 的 id，蹭上会跟人家的模型和凭据打架。
 ## 落盘的东西
 
 - 凭据：pi 的 `auth.json` 里键 `qwenwork`（`{type:"oauth", access, refresh, expires}`）
@@ -146,7 +173,9 @@ curl -s -u "pi:$PI_WEB_PASSWORD" -H "$O" -H 'content-type: application/json' -X 
 ## 目录结构
 
 ```
-index.ts          # pi 扩展入口：registerProvider + /qwenwork 命令
+assets/qwenwork-256.png   千问办公官方图标（pi-web 模型页用）
+tools/pi-web-icon.sh      给 pi-web 部署补图标的脚本
+index.ts
 src/config.ts     # 站点常量与全部可调口径（环境变量覆盖）
 src/auth.ts       # 设备码 PKCE、轮询、PAT 换取、T1 续期
 src/maas.ts       # 桌面会话 mint / 轮换 / 会话级 T2 缓存 / 请求头
