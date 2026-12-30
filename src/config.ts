@@ -155,6 +155,14 @@ export const CONFIG = {
   get titleSync() {
     return setting("QWENWORK_TITLE_SYNC", "titleSync") === "1";
   },
+  /** 云端联网搜索工具 web_search（涉隐私，默认关；开启后检索词会发送到千问办公云端） */
+  get webSearch() {
+    return setting("QWENWORK_WEB_SEARCH", "webSearch") === "1";
+  },
+  /** 相邻搜索请求的最小发送间隔（错峰防 429），0 = 不间隔 */
+  get webSearchMinIntervalMs() {
+    return num("QWENWORK_SEARCH_MIN_INTERVAL_MS", "webSearchMinIntervalMs", 0);
+  },
 };
 
 export function log(...args: unknown[]): void {

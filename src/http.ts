@@ -168,6 +168,32 @@ export function parseRateLimit(text: string): RateLimitHint | null {
   };
 }
 
+export const isAuthFailure = (text: string): boolean =>
+  /\b(401|403)\b|unauthorized|invalid[ _-]?(token|access)|authentication/i.test(text);
+const isQuotaFailure = (text: string): boolean =>
+  /insufficient|balance|billing|credit|余额|积分|额度/i.test(text);
+
+/**
+ * 网关原始报错 → 用户看得懂、知道下一步做什么（推理委托与搜索工具共用）。
+ *
+ * 文案同时影响 pi 的行为：pi 的自动重试按错误文本分类，`quota exceeded` / `billing`
+ * 等字样会被判为终局错误（pi-ai/utils/retry.js 的 NON_RETRYABLE 表），而 `rate limit`
+ * 会被重试。所以限流分支不能拄网关原话，只写自己的话。
+ */
+export function friendlyError(raw: string, retried = 0): string {
+  const limited = parseRateLimit(raw);
+  if (limited !== null) {
+    const window =
+      limited.limit === null ? "" : `，${limited.used ?? "?"}/${limited.limit} 次每分钟（按模型计）`;
+    const wait = limited.retryAfterMs === null ? "" : `，约 ${Math.round(limited.retryAfterMs / 1000)}s 后放行`;
+    return `千问办公限流（rate limit${window}${wait}）：${retried > 0 ? `已自动重试 ${retried} 次仍被限流，请稍后再发。` : "请稍后重试。"}`;
+  }
+  const text = redact(raw, 300);
+  if (isQuotaFailure(text)) return `千问办公额度不足：${text}（到 qwenwork.cn 查看余量，或换模型）`;
+  if (isAuthFailure(text)) return `千问办公登录态失效：${text}（用 /login qwenwork 重新授权）`;
+  return `千问办公请求失败：${text}`;
+}
+
 /** 网关侧客户端标识（缺版本头会被网关拒绝） */
 export function gatewayHeaders(options: { token?: string; json?: boolean } = {}): Record<string, string> {
   const headers: Record<string, string> = {

@@ -1,4 +1,6 @@
 /**
+ * 积分域（含原 balance.ts）：余额走网关 account-context，真实扣费走站点按轮账单。
+ *
  * 按轮真实积分消耗（站点域名，非网关）：
  * GET {SITE.origin}/user/billings/sessions/{桌面会话UUID}/turns/{requestId}/details
  *
@@ -6,7 +8,7 @@
  * 负且非零 = 已确认扣费；404 / 零 / 正数 = 尚未结算（不能当作免费，返回 null 让调用方重试）。
  */
 
-import { SITE } from "./config.ts";
+import { CONFIG, PATHS, SITE } from "./config.ts";
 import { QwenError, gatewayHeaders, isRecord, requestJson } from "./http.ts";
 import type { FetchLike } from "./types.ts";
 
@@ -66,4 +68,34 @@ export function composeBalanceStatus(
 ): string {
   const base = `千问办公积分 ${greenBold(remaining)}${exceeded ? "（已超额）" : ""}`;
   return turnCredits === null ? base : `${base} · 上轮 ${yellow(-turnCredits)}`;
+}
+
+/* ===== 余额（原 balance.ts）：只认 quota 字段，用于状态栏；实测个人身份返回 { remaining, exceeded } ===== */
+
+export interface Balance {
+  remaining: number | null;
+  exceeded: boolean;
+}
+
+/** 从 account-context 响应提取 quota；结构不符返回 null（绝不猜字段） */
+export function parseBalance(payload: unknown): Balance | null {
+  if (!isRecord(payload) || !isRecord(payload.data)) return null;
+  const quota = payload.data.quota;
+  if (!isRecord(quota)) return null;
+  const remaining =
+    typeof quota.remaining === "number" && Number.isFinite(quota.remaining) ? quota.remaining : null;
+  return { remaining, exceeded: quota.exceeded === true };
+}
+
+export async function fetchBalance(options: {
+  token: string;
+  signal?: AbortSignal;
+  fetchImpl?: FetchLike;
+}): Promise<Balance | null> {
+  const url = `${CONFIG.gateway}${PATHS.accountContext}`;
+  const result = await requestJson("account-context", url, { headers: gatewayHeaders({ token: options.token }) }, {
+    fetchImpl: options.fetchImpl,
+    signal: options.signal,
+  });
+  return parseBalance(result.data);
 }

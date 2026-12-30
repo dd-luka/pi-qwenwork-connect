@@ -2,15 +2,23 @@
  * 推理委托：把 pi 的请求转给 MaaS 网关（T2 鉴权 + 会话头），失败换成能行动的中文提示。
  *
  * 不自己写 SSE 解析：改掉 baseUrl（补协议路径前缀）、apiKey（换 T2）、headers（x-session-id 与 x-mm-*）
- * 三件事后，交给 pi-ai 内置的协议实现。
+ * 三件事后，交给宿主 pi-ai 内置的协议实现（compat 桥在本文件末尾，原 pi-ai.ts 并入；它是本插件唯一依赖的 pi 内部模块面，compat 入口被删那天只需换顶部 import 为 api/*.lazy 直接路径）。
  *
  * 429 限流（账号+模型的 60s 滑窗）在尚未吐字时按 body 里的 retry_after 退避重试；
  * pi 自己的两层重试都读不到这个值（只读 Retry-After 响应头），所以这一层必须自己写。
  */
 
+import {
+  anthropicMessagesApi,
+  createAssistantMessageEventStream,
+  googleGenerativeAIApi,
+  openAICompletionsApi,
+  openAIResponsesApi,
+} from "@earendil-works/pi-ai/compat";
+
 import { CONFIG, log } from "./config.ts";
 import { apiForModel } from "./catalog.ts";
-import { parseRateLimit, redact } from "./http.ts";
+import { friendlyError, isAuthFailure, parseRateLimit, redact } from "./http.ts";
 import {
   acquireQuotaSlot,
   acquireT2,
@@ -20,39 +28,12 @@ import {
   rateLimitKey,
   turnTransportContext,
 } from "./maas.ts";
-import { createAssistantMessageEventStream, errorStream, pushErrorEvent, streamFor, supportsApi } from "./pi-ai.ts";
 import type {
   AssistantEventStream,
   PiModel,
   StreamOptions,
   TranscriptContext,
 } from "./types.ts";
-
-const isAuthFailure = (text: string): boolean =>
-  /\b(401|403)\b|unauthorized|invalid[ _-]?(token|access)|authentication/i.test(text);
-const isQuotaFailure = (text: string): boolean =>
-  /insufficient|balance|billing|credit|余额|积分|额度/i.test(text);
-
-/**
- * 网关原始报错 → 用户看得懂、知道下一步做什么。
- *
- * 文案同时影响 pi 的行为：pi 的自动重试按错误文本分类，`quota exceeded` / `billing`
- * 等字样会被判为终局错误（pi-ai/utils/retry.js 的 NON_RETRYABLE 表），而 `rate limit`
- * 会被重试。所以限流分支不能抄网关原话，只写自己的话。
- */
-export function friendlyError(raw: string, retried = 0): string {
-  const limited = parseRateLimit(raw);
-  if (limited !== null) {
-    const window =
-      limited.limit === null ? "" : `，${limited.used ?? "?"}/${limited.limit} 次每分钟（按模型计）`;
-    const wait = limited.retryAfterMs === null ? "" : `，约 ${Math.round(limited.retryAfterMs / 1000)}s 后放行`;
-    return `千问办公限流（rate limit${window}${wait}）：${retried > 0 ? `已自动重试 ${retried} 次仍被限流，请稍后再发。` : "请稍后重试。"}`;
-  }
-  const text = redact(raw, 300);
-  if (isQuotaFailure(text)) return `千问办公额度不足：${text}（到 qwenwork.cn 查看余量，或换模型）`;
-  if (isAuthFailure(text)) return `千问办公登录态失效：${text}（用 /login qwenwork 重新授权）`;
-  return `千问办公请求失败：${text}`;
-}
 
 /**
  * MaaS 各协议的实际路径：openai 系在 `/v1/...`，anthropic 的 SDK 自己补 `/v1/messages`。
@@ -183,3 +164,76 @@ export async function streamQwenwork(
   void pump();
   return outer;
 }
+
+/* ===== pi-ai compat 桥（原 pi-ai.ts 并入，唯一引用方就是本文件） ===== */
+
+export type BuiltinStreamSimple = (
+  model: PiModel,
+  context: TranscriptContext,
+  options?: StreamOptions,
+) => AssistantEventStream;
+
+/** pi-ai 的 api 标识 → 内置 streamSimple 实现 */
+const IMPLEMENTATIONS: Record<string, () => { streamSimple: BuiltinStreamSimple }> = {
+  "openai-completions": openAICompletionsApi,
+  "openai-responses": openAIResponsesApi,
+  "anthropic-messages": anthropicMessagesApi,
+  "google-generative-ai": googleGenerativeAIApi,
+};
+
+export function supportsApi(api: string | undefined): boolean {
+  return api !== undefined && Object.hasOwn(IMPLEMENTATIONS, api);
+}
+
+export function streamFor(api: string): BuiltinStreamSimple {
+  const factory = IMPLEMENTATIONS[api];
+  if (factory === undefined) {
+    throw new Error(`qwenwork-connect: 不支持的 pi-ai api "${api}"`);
+  }
+  return factory().streamSimple;
+}
+
+const emptyUsage = () => ({
+  input: 0,
+  output: 0,
+  cacheRead: 0,
+  cacheWrite: 0,
+  totalTokens: 0,
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+});
+
+/** 统一构造 pi 的 error 事件，避免两处字段格式分叉 */
+export function pushErrorEvent(
+  stream: AssistantEventStream,
+  model: PiModel,
+  api: string,
+  message: string,
+): void {
+  stream.push({
+    type: "error",
+    reason: "error",
+    error: {
+      role: "assistant",
+      content: [],
+      api,
+      provider: model.provider ?? "qwenwork",
+      model: model.id,
+      usage: emptyUsage(),
+      stopReason: "error",
+      errorMessage: message,
+      timestamp: Date.now(),
+    },
+  });
+}
+
+/**
+ * pi 期望 streamSimple 返回事件流；失败也要以 error 事件收尾，
+ * 否则 TUI / pi-web 会停在「正在生成」而没有提示。
+ */
+export function errorStream(model: PiModel, message: string): AssistantEventStream {
+  const stream = createAssistantMessageEventStream() as unknown as AssistantEventStream;
+  pushErrorEvent(stream, model, model.api, message);
+  stream.end();
+  return stream;
+}
+

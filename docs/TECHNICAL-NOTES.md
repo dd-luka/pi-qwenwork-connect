@@ -13,9 +13,10 @@
 横切件：
 
 - **限流闸门**：键 = T1 credentialId + 模型 id（`rateLimitKey`），撞 429 后同「账号+模型」的后续请求对齐到放行时刻（≤150ms 抖动）；未吐字时最多 `rateLimitMaxRetries` 次按 429 body 里的 `retry_after` 退避重发（`src/http.ts` `parseRateLimit`，注意 JSON 嵌套时引号转义 `\"retry_after\"`）。报错文案刻意只写「限流（rate limit）」——`quota exceeded` 会命中 pi 的 NON_RETRYABLE 表，让 agent 层放弃兜底。
-- **计费状态栏**（`src/balance.ts` / `src/billing.ts`）：`usage.cost` 是倍率估算（基准 x1 = 输入 200 / 输出 800 / 缓存读 4 积分每百万 token）；真实扣费按轮账本 `details`，靠 `x-mm-client-request-id`（= turnId）归集，轮次结束后 5s→30s→60s→120s 有界重试，只查未结算 id，并发 4，401/403/429 暂停该会话 60s 不丢 id。
+- **计费状态栏**（`src/billing.ts`，含原 balance.ts）：`usage.cost` 是倍率估算（基准 x1 = 输入 200 / 输出 800 / 缓存读 4 积分每百万 token）；真实扣费按轮账本 `details`，靠 `x-mm-client-request-id`（= turnId）归集，轮次结束后 5s→30s→60s→120s 有界重试，只查未结算 id，并发 4，401/403/429 暂停该会话 60s 不丢 id。
 - **模型目录**（`src/catalog.ts`）：`/api/desktop/chat-modes` → pi 模型表；倍率 0 显示「限免」；思考档映射取目录自带 `thinking_policy.levels`。
-- **设置页**（`src/settings.ts` + `web/config.js` + `src/settings-tui.ts`）：`/qwenwork config` 打开 `ctx.ui.custom`，同步段发 `pi-web/v1/claim-ui { placement:"panel" }`，pi-web 画成右侧面板 tab（ADR 0008 命令卡），卡片失败自动落 TUI 兜底；数据层与写盘在 `settings.ts`，快照不带 PAT 明文。
+- **云端联网搜索**（`src/search.ts`，默认关）：`POST {maasBase}/v1/tools/web-search`，T2 鉴权 + MaaS 归因头，契约取证自 DSH 线上实现（query 截 70 码点、count 按 10 分页 10–50、recency 只认 day/week/month）。两条红线：搜索用**独立 requestId**（真网关实测 2027-01，t7-search-probe 轮询至 5min：共用 turnId 服务端也不把搜索归集进轮次账、搜索 id 不落按轮账本且余额差恰等于纯 chat——搜索计费若有也是滞后/批量结算，状态栏不显示）；搜索 401 = **T2 被拒**不是 T1 失效（重签一次再报）。不选 chat+搜索参数的路线：嵌套 LLM 双份配额双份延迟，且把一手来源换成二手结论（评估见 dev 记录）。
+- **设置页**（`src/settings.ts` 数据层+TUI 组件 + `web/config.js` 卡片）：`/qwenwork config` 打开 `ctx.ui.custom`，同步段发 `pi-web/v1/claim-ui { placement:"panel" }`，pi-web 画成右侧面板 tab（ADR 0008 命令卡），卡片失败自动落 TUI 兜底；写盘在 settings.ts，快照不带 PAT 明文（PAT 不进设置页，只认文件/环境变量）。
 - **会话标题同步**（`src/titlesync.ts`，默认关）：开启 `titleSync` 后把会话名同步到千问办公（服务端账单/会话列表展示用），**只传标题不传推理内容**；隐私闸门 `hasT2` 限定只上报跑过推理的会话。钩子：`session_info_changed`（/name 改名）+ `agent_settled`（兕底首报，未命名回落首条用户消息）。协议：首报 `POST /api/desktop-sessions/report {session_id, session_name, created_at, updated_at}`，409 = 服务端已有该会话 → `GET /api/chat-sessions/{uuid}` 取真实 `created_at` 重报；已注册后改名 `PATCH /api/chat-sessions/{uuid} {name}`，404 回落重报。标题规范化：控制字符→空格、空白折叠、截 50 码点（服务端上限）；进程内同名去重 + 每会话串行队列，失败静默进 debug 日志。
 
 ## 二、配置指南
@@ -25,18 +26,20 @@
 | 键 | 环境变量 | 默认 | 设置页 | 说明 |
 | --- | --- | --- | --- | --- |
 | `gateway` | `QWENWORK_GATEWAY` | `https://gateway.qwenwork.cn` | ✗ | 联调 / 代理；改后需重启 |
-| `personalAccessToken` | `QWENWORK_PAT` | 空 | ✓ | 免浏览器登录；**未用真 PAT 实测过** |
+| `personalAccessToken` | `QWENWORK_PAT` | 空 | ✗ | 免浏览器登录（不进设置页，写文件/环境变量）；**未用真 PAT 实测过** |
 | `baseSuffix` | `QWENWORK_BASE_SUFFIX` | 空 | ✗ | 追加到 mint 返回的 MaaS base_url |
 | `protocolOverride` | `QWENWORK_PROTOCOL_OVERRIDE` | 空 | ✗ | `id=anthropic-messages,...`；逃生门未实测 |
 | `deviceType` | `QWENWORK_DEVICE_TYPE` | `windows` | ✗ | `x-mm-device-type` 头 |
 | `maxCachedSessions` | `QWENWORK_MAX_CACHED_SESSIONS` | 64 | ✓ | T2 与积分状态缓存上限 |
 | `requestTimeoutMs` | `QWENWORK_TIMEOUT_MS` | 30000 | ✓ | 普通请求 / 目录 / 轮询超时 |
-| `loginTimeoutMs` | `QWENWORK_LOGIN_TIMEOUT_MS` | 300000 | ✓(高级) | 设备码整体等待 |
-| `loginPollIntervalMs` | `QWENWORK_LOGIN_POLL_MS` | 2000 | ✓(高级) | 设备码轮询间隔 |
+| `loginTimeoutMs` | `QWENWORK_LOGIN_TIMEOUT_MS` | 300000 | ✗ | 设备码整体等待（不进设置页） |
+| `loginPollIntervalMs` | `QWENWORK_LOGIN_POLL_MS` | 2000 | ✗ | 设备码轮询间隔（不进设置页） |
 | `catalogTtlMs` | `QWENWORK_CATALOG_TTL_MS` | 300000 | ✗ | 目录内存缓存时长 |
 | `rateLimitMaxRetries` | `QWENWORK_RATE_LIMIT_RETRIES` | 3 | ✓ | 429 重试次数，0=关 |
 | `rateLimitMaxWaitMs` | `QWENWORK_RATE_LIMIT_MAX_WAIT_MS` | 60000 | ✓ | 单次退避封顶 |
 | `debug` | `QWENWORK_DEBUG` | 关 | ✓ | stderr 脱敏诊断日志 |
+| `webSearch` | `QWENWORK_WEB_SEARCH` | 关 | ✓ | `web_search` 工具：开启后仅在当前模型属千问办公时激活声明（工具恒注册、`defaultActive:false`，不覆盖用户 /tools 选择） |
+| `webSearchMinIntervalMs` | `QWENWORK_SEARCH_MIN_INTERVAL_MS` | 0 | ✓ | 相邻搜索最小发送间隔（进程全局错峰，防同账号 429）；其它搜索参数（单请求 20s、总预算 25s、429 重试 1 次、401 重签 1 次）写死对齐 DSH 默认值 |
 | `titleSync` | `QWENWORK_TITLE_SYNC` | 关 | ✓ | 会话标题同步到千问办公；仅上报跑过推理的会话，只传标题 |
 | — | `QWENWORK_CACHE_FILE` | `<agent>/qwenwork-catalog.json` | ✗ | 目录落盘位置，仅测试隔离用 |
 

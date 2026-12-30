@@ -7,15 +7,14 @@
 
 import { cachedModels, fetchCatalog, resetCatalogCache, toProviderModels } from "./src/catalog.ts";
 import { CONFIG, PROVIDER_ID, log } from "./src/config.ts";
-import { resetDefaults, setPat, setValue, snapshot, settingsFilePath } from "./src/settings.ts";
-import { SettingsPanel } from "./src/settings-tui.ts";
+import { FIELDS, resetDefaults, SettingsPanel, setValue, snapshot, settingsFilePath } from "./src/settings.ts";
 import { QwenError, parseRateLimit, redact } from "./src/http.ts";
 import { acquireT2, beginTurn, clearT2Cache, drainTurnRequestIds, hasT2, normalizeDesktopSessionUuid, t2CacheStats } from "./src/maas.ts";
 import { exchangePat, loginWithDeviceCode, refreshT1 } from "./src/auth.ts";
 import { hintFirstRun } from "./src/first-run.ts";
-import { fetchBalance } from "./src/balance.ts";
-import { TURN_POLL_OFFSETS_MS, composeBalanceStatus, fetchTurnCredits } from "./src/billing.ts";
+import { fetchBalance, TURN_POLL_OFFSETS_MS, composeBalanceStatus, fetchTurnCredits } from "./src/billing.ts";
 import { syncSessionTitle } from "./src/titlesync.ts";
+import { runWebSearch, webSearchResultText } from "./src/search.ts";
 import { streamQwenwork } from "./src/stream.ts";
 import type { ExtensionAPI, ExtensionContext } from "./src/types.ts";
 
@@ -63,6 +62,24 @@ const say = (ctx: unknown, text: string): void => {
 const describeError = (error: unknown): string =>
   error instanceof QwenError ? `${error.code}: ${error.message}` : redact(String(error), 300);
 
+/** 回执里只出现界面上的中文 label，不把英文键名拍给用户 */
+const labelOf = (key: string): string => FIELDS.find((f) => f.key === key)?.label ?? key;
+
+/**
+ * web_search 工具声明的激活同步：开关开 且 当前模型属千问办公才进 active set。
+ * 工具本身恒注册（pi 不能注销工具，defaultActive:false 保证关着时模型看不到声明）。
+ * shortcut: setActiveTools 只动本会话；pi-web 其它活跃会话等各自 session_start 生效。
+ */
+function syncWebSearchTool(pi: ExtensionAPI, ctx: ExtensionContext): void {
+  if (typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") return;
+  const want =
+    CONFIG.webSearch && (ctx.model as { provider?: string } | undefined)?.provider === PROVIDER_ID;
+  const active = pi.getActiveTools();
+  const kept = active.filter((name) => name !== "web_search"); // 只动自己的键，别覆盖用户的 /tools 选择
+  const next = want ? [...kept, "web_search"] : kept;
+  if (next.length !== active.length) pi.setActiveTools(next);
+}
+
 /**
  * 重查轮次拖一点随机偏移：同一账号的多个会话可能几乎同时结算，重试时间点不要完全对齐。
  * 首轮（5s）不拖，保持“轮次刚结束就尽快拿到上轮消耗”。查账走站点配额，不占大模型的 12 次/分钟窗口。
@@ -109,7 +126,7 @@ async function openSettings(pi: ExtensionAPI, ctx: ExtensionContext): Promise<vo
     }
     if (id === "reset") {
       resetDefaults();
-      return settle("已恢复默认（保留 PAT 与文件里的其它键）");
+      return settle("已恢复默认（PAT 保留）");
     }
     if (id === "refresh") {
       notice = "刷新中…";
@@ -128,47 +145,36 @@ async function openSettings(pi: ExtensionAPI, ctx: ExtensionContext): Promise<vo
   };
   const handle = (message: { type?: string; key?: string; value?: unknown; action?: string }): void => {
     if (message.type === "set" && message.key !== undefined) {
-      notice = setValue(message.key, message.value) ?? `已保存 ${message.key}`;
-    } else if (message.type === "pat") {
-      setPat(typeof message.value === "string" ? message.value : null);
-      notice = typeof message.value === "string" && message.value.trim() !== "" ? "已保存 PAT" : "已清除 PAT";
+      notice = setValue(message.key, message.value) ?? `已保存「${labelOf(message.key)}」`;
+      if (message.key === "webSearch") syncWebSearchTool(pi, ctx); // 保存即生效，不等新会话
     } else if (message.type === "action" && message.action !== undefined) {
       return runAction(message.action);
     } else notice = "未知的卡片消息";
     requestRender?.();
   };
-  for (;;) {
-    const outcome = await ui.custom((tui, theme, _kb, done) => {
-      requestRender = () => tui.requestRender();
-      const events = pi.events as { emit?(channel: string, payload: unknown): void } | undefined;
-      events?.emit?.("pi-web/v1/claim-ui", {
-        entry: "./web/config.js",
-        placement: "panel",
-        props: () => snapshot(notice),
-        onMessage: (message: Parameters<typeof handle>[0]) => handle(message),
-      });
-      return new SettingsPanel({
-        theme: theme as never,
-        onSet: (key, raw) => {
-          const error = setValue(key, raw);
-          notice = error ?? `已保存 ${key}`;
-          return error;
-        },
-        onAction: runAction,
-        onPat: () => done({ action: "pat" }),
-        onClose: () => done(),
-        requestRender: () => tui.requestRender(),
-      });
+  await ui.custom((tui, theme, _kb, done) => {
+    requestRender = () => tui.requestRender();
+    const events = pi.events as { emit?(channel: string, payload: unknown): void } | undefined;
+    events?.emit?.("pi-web/v1/claim-ui", {
+      entry: "./web/config.js",
+      placement: "panel",
+      props: () => snapshot(notice),
+      onMessage: (message: Parameters<typeof handle>[0]) => handle(message),
     });
-    requestRender = null;
-    const action = (outcome as { action?: string } | undefined)?.action;
-    if (action !== "pat") return;
-    const value = await ui.input?.("粘贴 QwenWork PAT（留空 = 清除）", "pat-…");
-    if (value !== undefined) {
-      setPat(value);
-      notice = value.trim() === "" ? "已清除 PAT" : "已保存 PAT";
-    }
-  }
+    return new SettingsPanel({
+      theme: theme as never,
+      onSet: (key, raw) => {
+        const error = setValue(key, raw);
+        notice = error ?? `已保存「${labelOf(key)}」`;
+        if (key === "webSearch") syncWebSearchTool(pi, ctx);
+        return error;
+      },
+      onAction: runAction,
+      onClose: () => done(),
+      requestRender: () => tui.requestRender(),
+    });
+  });
+  requestRender = null;
 }
 
 export default function activate(pi: ExtensionAPI, deps: ActivateDeps = {}): void {
@@ -239,6 +245,48 @@ export default function activate(pi: ExtensionAPI, deps: ActivateDeps = {}): voi
     },
     streamSimple: streamQwenwork,
   });
+
+  // 云端联网搜索（涉隐私，默认关）：模型侧契约是普通 function tool，
+  // 调用转化在 src/search.ts（T2 鉴权打 MaaS 搜索端点），不碰推理链路。
+  if (typeof pi.registerTool === "function") {
+    pi.registerTool({
+      name: "web_search",
+      label: "联网搜索",
+      description: "搜索互联网获取实时信息（千问办公云端搜索），返回带 URL 的来源列表",
+      promptSnippet: "联网搜索，返回带 URL 的来源列表",
+      promptGuidelines: ["Use web_search when the answer needs current, recent or online information."],
+      defaultActive: false,
+      parameters: {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "检索词（前 70 字有效）" },
+          max_results: { type: "integer", minimum: 1, maximum: 50, description: "返回来源数，默认 5" },
+          time_range: { type: "string", enum: ["day", "week", "month"], description: "仅近一天/一周/一月，缺省不限制" },
+        },
+        required: ["query"],
+        additionalProperties: false,
+      },
+      async execute(_toolCallId, input, signal, _onUpdate, ctx) {
+        const t1 = await readT1(ctx);
+        const sid =
+          (ctx.sessionManager as { getSessionId?(): string } | undefined)?.getSessionId?.() ?? "default";
+        const out = await runWebSearch({
+          t1,
+          piSessionId: sid,
+          query: String(input?.query ?? ""),
+          ...(typeof input?.max_results === "number" ? { maxResults: input.max_results } : {}),
+          ...(typeof input?.time_range === "string" ? { timeRange: input.time_range } : {}),
+          ...(signal !== undefined ? { signal } : {}),
+        });
+        return {
+          content: [{ type: "text", text: webSearchResultText(out) }],
+          details: { results: out.results.length },
+        };
+      },
+    });
+  } else {
+    log("宿主不支持 registerTool，跳过 web_search（pi 版本过旧？）");
+  }
 
   pi.registerCommand("qwenwork", {
     description: "千问办公：status | refresh | doctor | logout | config",
@@ -411,12 +459,18 @@ export default function activate(pi: ExtensionAPI, deps: ActivateDeps = {}): voi
       .then((token) => syncSessionTitle({ token, sessionUuid: normalizeDesktopSessionUuid(sid), name }))
       .catch((error) => log("titlesync", describeError(error)));
   };
-  pi.on?.("session_start", (_data: unknown, ctx: ExtensionContext) => refreshBalance(ctx));
+  pi.on?.("session_start", (_data: unknown, ctx: ExtensionContext) => {
+    refreshBalance(ctx);
+    syncWebSearchTool(pi, ctx);
+  });
   pi.on?.("before_agent_start", (_data: unknown, ctx: ExtensionContext) => {
     if ((ctx.model as { provider?: string } | undefined)?.provider !== PROVIDER_ID) return;
     beginTurn(sessionIdOf(ctx));
   });
-  pi.on?.("model_select", (_data: unknown, ctx: ExtensionContext) => refreshBalance(ctx));
+  pi.on?.("model_select", (_data: unknown, ctx: ExtensionContext) => {
+    refreshBalance(ctx);
+    syncWebSearchTool(pi, ctx);
+  });
   pi.on?.("session_info_changed", (_data: unknown, ctx: ExtensionContext) => syncTitle(ctx));
   pi.on?.("agent_settled", (_data: unknown, ctx: ExtensionContext) => {
     if ((ctx.model as { provider?: string } | undefined)?.provider !== PROVIDER_ID) return;

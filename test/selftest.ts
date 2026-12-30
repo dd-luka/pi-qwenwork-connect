@@ -12,13 +12,12 @@ import assert from "node:assert/strict";
 import { buildAuthorizeUrl, buildRefreshBody, credentialFromPoll, exchangePat, pollDeviceToken } from "../src/auth.ts";
 import { cachedModels, modelDisplayName, parseCatalogPayload, fetchCatalog, resetCatalogCache, thinkingLevelMapOf, toProviderModels } from "../src/catalog.ts";
 import { CONFIG, PATHS, overrideConfig, reloadFileConfig } from "../src/config.ts";
-import { QwenError, parseRateLimit } from "../src/http.ts";
+import { friendlyError, QwenError, parseRateLimit } from "../src/http.ts";
 import { acquireQuotaSlot, acquireT2, beginTurn, clearT2Cache, drainTurnRequestIds, invalidateT2, maasHeaders, noteAccountRateLimit, normalizeDesktopSessionUuid, normalizeMaasBaseUrl, rateLimitKey, t2CacheStats, turnTransportContext } from "../src/maas.ts";
 import { streamQwenwork } from "../src/stream.ts";
-import { friendlyError } from "../src/stream.ts";
-import { fetchBalance, parseBalance } from "../src/balance.ts";
-import { composeBalanceStatus, fetchTurnCredits } from "../src/billing.ts";
+import { composeBalanceStatus, fetchBalance, fetchTurnCredits, parseBalance } from "../src/billing.ts";
 import { normalizeTitle, syncSessionTitle } from "../src/titlesync.ts";
+import { runWebSearch, webSearchResultText } from "../src/search.ts";
 import { resetDefaults, setPat, setValue, snapshot } from "../src/settings.ts";
 import type { FetchLike } from "../src/types.ts";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -29,6 +28,8 @@ import activate, { sessionTitleOf } from "../index.ts";
 
 // 自检绝不写进真机的目录缓存（catalog.ts 每次现读这个变量）
 process.env.QWENWORK_CACHE_FILE = join(tmpdir(), `qwenwork-selftest-${process.pid}.json`);
+// 同理隔离真机 qwenwork.json：用户开着 titleSync/webSearch 时，「默认关」类断言不能被真机配置砸到
+process.env.PI_CODING_AGENT_DIR = mkdtempSync(join(tmpdir(), "qwenwork-selftest-dir-"));
 
 let passed = 0;
 const checks: Array<[string, () => unknown | Promise<unknown>]> = [];
@@ -476,7 +477,9 @@ test("限流闸门（账号+模型）：同键并发一起退避，不同模型�
   const waited = await acquireQuotaSlot(account);
   assert.ok(waited >= 100, `应等满约 120ms，实际 ${waited}`);
   assert.ok(waited <= 1_500, `等待不该远超 retry_after + 抖动（负载高时定时器会拖后），实际 ${waited}`);
-  assert.equal(await acquireQuotaSlot(account), 0, "放行后不该再等");
+  // setTimeout 可能比 Date.now 基准早 1ms 触发（两套时钟取整），严格 0 在负载下偶发失败——这是之前 flake 的根因
+  const afterRelease = await acquireQuotaSlot(account);
+  assert.ok(afterRelease <= 5, `放行后不该再等，实际 ${afterRelease}ms`);
   assert.equal(await acquireQuotaSlot(otherModel), 0, "限额按模型分键，另一个模型不该被拖住");
 
   const controller = new AbortController();
@@ -1305,6 +1308,7 @@ test("web card：首帧渲染 + update(整 card) 不炸（回归：曾把 next �
       appendChild: (c: unknown) => (el.children as unknown[]).push(c),
       replaceChildren: () => ((el.children as unknown[]).length = 0),
       addEventListener: () => {},
+      setAttribute: () => {},
       querySelector: (sel: string) => (el.children as Array<Record<string, unknown>>).find((c) => String(c.className ?? "").split(" ").includes(sel.slice(1))),
     };
     return el;
@@ -1397,6 +1401,181 @@ test("标题同步开关：关闭时不取密钥不发请求", async () => {
   for (const [event, fn] of events) if (event === "session_info_changed") fn(undefined, ctx);
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(keyTouched, false, "开关关闭时不该取密钥");
+});
+
+// --- 云端联网搜索 ---
+const searchMint: FetchLike = async (url, init) =>
+  jsonResponse({
+    access_token: "T2-s",
+    session_id: (JSON.parse(String(init?.body)) as { session_id: string }).session_id,
+    base_url: "https://maas.example.com",
+    ttl_ms: 1_800_000,
+    expires_at_ms: Date.now() + 1_800_000,
+  });
+
+const gatewayWithSearch = (onSearch: (init?: RequestInit) => Response): FetchLike =>
+  async (url, init) =>
+    String(url).endsWith("/api/desktop-sessions")
+      ? searchMint(url, init)
+      : onSearch(init);
+
+test("搜索契约：70 码点截断、count 取整、recency 映射、头不复用轮次 requestId", async () => {
+  clearT2Cache();
+  const seen: Array<{ url: string; body: Record<string, unknown>; headers: Record<string, string> }> = [];
+  const fetchImpl = gatewayWithSearch((init) => {
+    const h = init?.headers as unknown as Record<string, string>;
+    seen.push({ url: "https://maas.example.com/v1/tools/web-search", body: JSON.parse(String(init?.body)), headers: h });
+    return jsonResponse({ results: [{ title: "标题", url: "https://a.cn", snippet: "摘要" }] });
+  });
+  const turn = beginTurn("s-search");
+  const out = await runWebSearch({
+    t1: "T1",
+    piSessionId: "s-search",
+    query: `${"🚀".repeat(80)} 最新新闻`,
+    maxResults: 12,
+    timeRange: "week",
+    fetchImpl,
+  });
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0]!.url, "https://maas.example.com/v1/tools/web-search");
+  const body = seen[0]!.body as { query: string; count: number; recency: string };
+  assert.equal(body.query, Array.from("🚀".repeat(80)).slice(0, 70).join(""), "按码点截 70");
+  assert.equal(body.count, 20);
+  assert.equal(body.recency, "oneWeek");
+  const h = seen[0]!.headers;
+  assert.equal(h["x-session-id"], normalizeDesktopSessionUuid("s-search"));
+  assert.equal(h["Authorization"], "Bearer T2-s");
+  assert.ok(String(h["x-mm-client-request-id"]) !== turn.requestId, "搜索共用轮次 id 会污染按轮账单");
+  assert.equal(out.results[0]!.title, "标题");
+});
+
+test("搜索结果归一化：丢无 url、兜底链、maxResults 截断、空列表是结果不是错误", async () => {
+  clearT2Cache();
+  const fetchImpl = gatewayWithSearch(() =>
+    jsonResponse({
+      results: [
+        { title: "A", url: "https://a", snippet: "s1" },
+        { title: "无链接条目", content: "x" },
+        { url: "https://b", summary: "s2" },
+        { url: "https://c", content: "正文" },
+        "junk",
+      ],
+    }),
+  );
+  const out = await runWebSearch({ t1: "T1", piSessionId: "s-norm", query: "q", maxResults: 3, fetchImpl });
+  assert.deepEqual(out.results.map((r) => r.url), ["https://a", "https://b", "https://c"]);
+  assert.equal(out.results[1]!.title, "https://b", "缺 title 兜底 url");
+  assert.equal(out.results[1]!.snippet, "s2", "summary 参与兜底链");
+  assert.equal(out.results[2]!.snippet, "正文", "content 参与兜底链");
+  const empty = await runWebSearch({ t1: "T1", piSessionId: "s-norm", query: "q", fetchImpl: gatewayWithSearch(() => jsonResponse({ results: [] })) });
+  assert.ok(webSearchResultText(empty).includes("未返回可用结果"));
+  assert.ok(webSearchResultText(out).startsWith("联网搜索「q」"));
+});
+
+test("搜索 401：重签 T2 重试一次；再 401 才报登录态失效", async () => {
+  clearT2Cache();
+  let mints = 0;
+  let searches = 0;
+  const fetchImpl: FetchLike = async (url, init) => {
+    if (String(url).endsWith("/api/desktop-sessions")) {
+      mints += 1;
+      return jsonResponse({ access_token: `T2-r${mints}`, session_id: normalizeDesktopSessionUuid("s-401"), base_url: "https://maas.example.com", ttl_ms: 1_800_000, expires_at_ms: Date.now() + 1_800_000 });
+    }
+    searches += 1;
+    return searches === 1 ? new Response("{}", { status: 401 }) : jsonResponse({ results: [{ title: "ok", url: "https://x" }] });
+  };
+  const out = await runWebSearch({ t1: "T1", piSessionId: "s-401", query: "q", fetchImpl });
+  assert.equal(out.results.length, 1);
+  assert.equal(searches, 2);
+  assert.equal(mints, 2, "重签应强制新开 T2");
+
+  clearT2Cache();
+  await assert.rejects(
+    () => runWebSearch({ t1: "T1", piSessionId: "s-401b", query: "q", fetchImpl: gatewayWithSearch(() => new Response("{}", { status: 401 })) }),
+    (error: unknown) => error instanceof QwenError && error.message.includes("登录态失效"),
+    "T1 真失效时文案应指向重新授权",
+  );
+});
+
+test("搜索 429：按 retry_after 等待重试一次，仍限流则报限流文案", async () => {
+  clearT2Cache();
+  let n = 0;
+  const fetchImpl = gatewayWithSearch(() => {
+    n += 1;
+    return new Response(JSON.stringify({ error: { message: 'rate limit, "retry_after": 0.01' } }), { status: 429 });
+  });
+  const started = Date.now();
+  await assert.rejects(
+    () => runWebSearch({ t1: "T1", piSessionId: "s-429", query: "q", fetchImpl }),
+    (error: unknown) => error instanceof QwenError && error.message.includes("限流（rate limit"),
+  );
+  assert.equal(n, 2, "429 只重试一次");
+  assert.ok(Date.now() - started >= 10);
+});
+
+test("搜索错峰：webSearchMinIntervalMs 拉开相邻请求", async () => {
+  clearT2Cache();
+  overrideConfig("webSearchMinIntervalMs", "150");
+  try {
+    const fetchImpl = gatewayWithSearch(() => jsonResponse({ results: [{ title: "t", url: "https://t" }] }));
+    const t0 = Date.now();
+    await runWebSearch({ t1: "T1", piSessionId: "s-gate", query: "q1", fetchImpl });
+    await runWebSearch({ t1: "T1", piSessionId: "s-gate", query: "q2", fetchImpl });
+    assert.ok(Date.now() - t0 >= 140, "第二条搜索应等够间隔");
+  } finally {
+    overrideConfig("webSearchMinIntervalMs", null);
+  }
+});
+
+test("web_search 开关：默认关；开且模型属 qwenwork 才激活，且保留用户其它工具", () => {
+  const events: Array<[string, (d: unknown, c: unknown) => void]> = [];
+  let registered: Record<string, unknown> | undefined;
+  let active = ["bash", "read"];
+  activate({
+    registerProvider: () => {},
+    registerCommand: () => {},
+    on: (event: string, fn: (d: unknown, c: unknown) => void) => void events.push([event, fn]),
+    registerTool: (def: Record<string, unknown>) => void (registered = def),
+    getActiveTools: () => active,
+    setActiveTools: (names: readonly string[]) => void (active = [...names]),
+  } as never);
+  assert.equal((registered as { name?: string } | undefined)?.name, "web_search");
+  assert.equal((registered as { defaultActive?: boolean } | undefined)?.defaultActive, false);
+  const fire = (event: string, ctx: unknown) => {
+    for (const [e, fn] of events) if (e === event) fn(undefined, ctx);
+  };
+  const qCtx = { model: { provider: "qwenwork" }, ui: {}, sessionManager: { getSessionId: () => "s-toggle" } };
+  overrideConfig("webSearch", null);
+  fire("session_start", qCtx);
+  assert.ok(!active.includes("web_search"), "默认关时不进 active set");
+  overrideConfig("webSearch", "1");
+  fire("model_select", qCtx);
+  assert.ok(active.includes("web_search") && active.includes("bash"), "激活时不能砸掉用户已有工具");
+  fire("model_select", { ...qCtx, model: { provider: "anthropic" } });
+  assert.ok(!active.includes("web_search"), "换到别的 provider 应撤下声明");
+  overrideConfig("webSearch", null);
+});
+
+test("设置页 webSearch：默认关、bool 校验、保存即时生效", () => {
+  const dir = mkdtempSync(join(tmpdir(), "qwenwork-ws-"));
+  const saved = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = dir;
+  try {
+    overrideConfig("webSearch", null);
+    overrideConfig("webSearchMinIntervalMs", null);
+    reloadFileConfig();
+    assert.equal(CONFIG.webSearch, false, "默认关");
+    assert.equal(CONFIG.webSearchMinIntervalMs, 0);
+    assert.equal(setValue("webSearch", "true"), null);
+    assert.equal(CONFIG.webSearch, true, "写文件后即时生效");
+    assert.ok(setValue("webSearchMinIntervalMs", "-1")?.includes("最小"));
+    const snap = snapshot() as { groups: Array<{ rows: Array<{ key: string }> }> };
+    assert.ok(snap.groups.some((g) => g.rows.some((r) => r.key === "webSearch")), "工具组进设置页");
+  } finally {
+    if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = saved;
+    rmSync(dir, { recursive: true, force: true });
+    reloadFileConfig();
+  }
 });
 
 for (const [name, fn] of checks) {

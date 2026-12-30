@@ -2,7 +2,8 @@
  * 设置页数据层（pi-web web card 与 CLI TUI 共用）。
  *
  * 只管界面上暴露的键；gateway / baseSuffix / deviceType / catalogTtlMs /
- * protocolOverride 属于联调向配置，不进 UI，在 qwenwork.json 里直接编辑。
+ * protocolOverride / 设备码超时与轮询 / personalAccessToken 属于联调与无 UI 场景配置，
+ * 不进 UI，在 qwenwork.json 里直接编辑。
  * 写文件保留未知键（含 PAT 与上面那些），保存即 reloadFileConfig 生效。
  */
 
@@ -17,8 +18,6 @@ export interface FieldMeta {
   label: string;
   group: string;
   type: "int" | "bool";
-  /** 展示单位换算：ms 值按秒/分钟显示 */
-  unit?: "ms" | "count";
   defaultValue: number | boolean;
   min?: number;
   max?: number;
@@ -27,16 +26,16 @@ export interface FieldMeta {
   hint?: string;
 }
 
-/** 界面字段清单。第一行会成为 web card tab 标题，见 index.ts 的 props() */
+/** 界面字段清单（分组按出现顺序呈现：工具 → 限流与缓存 → 隐私 → 调试）。时间值一律裸 ms，单位写进 label */
 export const FIELDS: FieldMeta[] = [
-  { key: "rateLimitMaxRetries", label: "429 自动重试次数", group: "限流与缓存", type: "int", unit: "count", defaultValue: 3, min: 0, max: 10, envVar: "QWENWORK_RATE_LIMIT_RETRIES", hint: "0 = 关闭" },
-  { key: "rateLimitMaxWaitMs", label: "单次退避封顶", group: "限流与缓存", type: "int", unit: "ms", defaultValue: 60_000, min: 1_000, max: 600_000, envVar: "QWENWORK_RATE_LIMIT_MAX_WAIT_MS" },
-  { key: "requestTimeoutMs", label: "请求超时", group: "限流与缓存", type: "int", unit: "ms", defaultValue: 30_000, min: 1_000, max: 600_000, envVar: "QWENWORK_TIMEOUT_MS" },
-  { key: "maxCachedSessions", label: "会话缓存上限", group: "限流与缓存", type: "int", unit: "count", defaultValue: 64, min: 1, max: 10_000, envVar: "QWENWORK_MAX_CACHED_SESSIONS" },
-  { key: "loginTimeoutMs", label: "设备码整体等待", group: "凭据", type: "int", unit: "ms", defaultValue: 300_000, min: 10_000, max: 900_000, advanced: true, envVar: "QWENWORK_LOGIN_TIMEOUT_MS" },
-  { key: "loginPollIntervalMs", label: "设备码轮询间隔", group: "凭据", type: "int", unit: "ms", defaultValue: 2_000, min: 500, max: 60_000, advanced: true, envVar: "QWENWORK_LOGIN_POLL_MS" },
-  { key: "debug", label: "诊断日志（stderr）", group: "调试", type: "bool", defaultValue: false, envVar: "QWENWORK_DEBUG" },
-  { key: "titleSync", label: "同步会话标题到千问办公", group: "隐私", type: "bool", defaultValue: false, envVar: "QWENWORK_TITLE_SYNC", hint: "开启后，跑过推理的会话标题（未 /name 命名时为首条消息，同界面显示）会上传到 qwenwork.cn（账单/会话列表显示用）；纯本地会话不会上报" },
+  { key: "webSearch", label: "联网搜索工具", group: "工具", type: "bool", defaultValue: false, envVar: "QWENWORK_WEB_SEARCH", hint: "向 pi 注册 web_search 工具" },
+  { key: "webSearchMinIntervalMs", label: "搜索最小间隔（ms）", group: "工具", type: "int", defaultValue: 0, min: 0, max: 60_000, envVar: "QWENWORK_SEARCH_MIN_INTERVAL_MS", hint: "0=不隔；常撞 429 再调" },
+  { key: "rateLimitMaxRetries", label: "429 重试次数", group: "限流与缓存", type: "int", defaultValue: 3, min: 0, max: 10, envVar: "QWENWORK_RATE_LIMIT_RETRIES", hint: "0=关" },
+  { key: "rateLimitMaxWaitMs", label: "单次退避封顶（ms）", group: "限流与缓存", type: "int", defaultValue: 60_000, min: 1_000, max: 600_000, envVar: "QWENWORK_RATE_LIMIT_MAX_WAIT_MS" },
+  { key: "requestTimeoutMs", label: "请求超时（ms）", group: "限流与缓存", type: "int", defaultValue: 30_000, min: 1_000, max: 600_000, envVar: "QWENWORK_TIMEOUT_MS" },
+  { key: "maxCachedSessions", label: "会话缓存上限", group: "限流与缓存", type: "int", defaultValue: 64, min: 1, max: 10_000, envVar: "QWENWORK_MAX_CACHED_SESSIONS" },
+  { key: "titleSync", label: "同步会话标题", group: "隐私", type: "bool", defaultValue: false, envVar: "QWENWORK_TITLE_SYNC", hint: "千问账单页面按标题区分显示" },
+  { key: "debug", label: "诊断日志", group: "调试", type: "bool", defaultValue: false, envVar: "QWENWORK_DEBUG", hint: "向 stderr 输出诊断信息" },
 ];
 
 export function settingsFilePath(): string {
@@ -115,7 +114,6 @@ export function snapshot(notice?: string): Record<string, unknown> {
       label: meta.label,
       group: meta.group,
       type: meta.type,
-      unit: meta.unit ?? "count",
       advanced: meta.advanced === true,
       hint: meta.hint ?? null,
       value: effective,
@@ -135,7 +133,6 @@ export function snapshot(notice?: string): Record<string, unknown> {
   return {
     title: "千问办公 · 设置",
     groups,
-    pat: { set: file.personalAccessToken !== undefined || (process.env.QWENWORK_PAT ?? "").trim() !== "" },
     file: settingsFilePath(),
     notice: notice ?? null,
     actions: [
@@ -144,4 +141,122 @@ export function snapshot(notice?: string): Record<string, unknown> {
       { id: "reset", label: "恢复默认", danger: true },
     ],
   };
+}
+
+/* ===== TUI 面板（原 settings-tui.ts）：pi CLI 主形态，也是 web card 失败的兜底 =====
+ * 键位：↑/↓ 移动 · Enter 编辑/执行 · 数字输入 · Esc 取消编辑或关闭。
+ */
+
+type Row =
+  | { kind: "field"; key: string; label: string; type: "int" | "bool"; rawValue: number | boolean; changed: boolean; envLocked: boolean; hint: string | null }
+  | { kind: "button"; id: string; label: string; danger?: boolean };
+
+interface ThemeLike {
+  fg(color: string, text: string): string;
+  bold(text: string): string;
+}
+
+export interface SettingsTuiDeps {
+  theme: ThemeLike;
+  /** 返回 null=成功，字符串=错误回执 */
+  onSet(key: string, raw: unknown): string | null;
+  onAction(id: string): void;
+  onClose(): void;
+  requestRender(): void;
+}
+
+const KEY = { up: "\x1b[A", down: "\x1b[B", enter: "\r", esc: "\x1b", backspace: "\x7f" };
+
+interface SnapRow {
+  key: string;
+  label: string;
+  type: "int" | "bool";
+  hint: string | null;
+  value: number | boolean;
+  changed: boolean;
+  envLocked: boolean;
+}
+
+export class SettingsPanel {
+  private cursor = 0;
+  private editing: { key: string; text: string } | null = null;
+  private notice: string | null = null;
+  private readonly deps: SettingsTuiDeps;
+
+  constructor(deps: SettingsTuiDeps) {
+    this.deps = deps;
+  }
+
+  private rows(): Row[] {
+    const snap = snapshot() as unknown as {
+      groups: Array<{ rows: SnapRow[] }>;
+      actions: Array<{ id: string; label: string; danger?: boolean }>;
+    };
+    const rows: Row[] = [];
+    for (const g of snap.groups) {
+      for (const r of g.rows) {
+        rows.push({
+          kind: "field",
+          key: r.key,
+          label: r.label,
+          type: r.type,
+          rawValue: r.value,
+          changed: r.changed,
+          envLocked: r.envLocked,
+          hint: r.hint,
+        });
+      }
+    }
+    for (const a of snap.actions) rows.push({ kind: "button", id: a.id, label: a.label, danger: a.danger === true });
+    return rows;
+  }
+
+  handleInput(data: string): void {
+    if (this.editing !== null) {
+      if (data === KEY.enter) {
+        this.notice = this.deps.onSet(this.editing.key, this.editing.text) ?? "已保存";
+        this.editing = null;
+      } else if (data === KEY.esc) this.editing = null;
+      else if (data === KEY.backspace || data === "\b") this.editing = { ...this.editing, text: this.editing.text.slice(0, -1) };
+      else if (data.length === 1 && data >= "0" && data <= "9") this.editing = { ...this.editing, text: this.editing.text + data };
+      return this.deps.requestRender();
+    }
+    const rows = this.rows();
+    if (data === KEY.esc || data === "q") return this.deps.onClose();
+    if (data === KEY.down) this.cursor = Math.min(this.cursor + 1, rows.length - 1);
+    else if (data === KEY.up) this.cursor = Math.max(this.cursor - 1, 0);
+    else if (data === KEY.enter || data === " ") {
+      const row = rows[this.cursor]!;
+      if (row.kind === "field") {
+        if (row.type === "bool") this.notice = this.deps.onSet(row.key, !row.rawValue) ?? "已保存";
+        else this.editing = { key: row.key, text: String(row.rawValue) };
+      } else return this.deps.onAction(row.id);
+    } else return;
+    this.deps.requestRender();
+  }
+
+  render(): string[] {
+    const { theme } = this.deps;
+    const rows = this.rows();
+    const lines = [theme.bold("千问办公 · 设置"), ""];
+    rows.forEach((row, i) => {
+      const mark = i === this.cursor ? theme.fg("accent", "▸ ") : "  ";
+      if (row.kind === "field") {
+        const editing = this.editing?.key === row.key;
+        const shown = editing ? `[${this.editing!.text}▌]` : row.type === "bool" ? (row.rawValue ? "开" : "关") : String(row.rawValue);
+        const flags = [
+          row.changed && !editing ? theme.fg("success", "已改") : null,
+          row.envLocked ? theme.fg("warning", "环境变量锁") : null,
+        ].filter(Boolean);
+        lines.push(`${mark}${row.label}  ${shown} ${flags.join(" ")}${row.hint !== null && !editing ? theme.fg("dim", `（${row.hint}）`) : ""}`);
+      } else {
+        lines.push(`${mark}${theme.fg(row.danger === true ? "error" : "accent", row.label)}`);
+      }
+    });
+    if (this.notice !== null) lines.push("", this.notice);
+    lines.push("", theme.fg("dim", "↑↓ 选择 · enter 编辑 · esc 关闭 · 联调项改 qwenwork.json"));
+    return lines;
+  }
+
+  invalidate(): void {}
 }

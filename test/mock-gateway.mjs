@@ -53,6 +53,19 @@ createServer(async (req, res) => {
     });
   }
 
+  if (path.endsWith("/v1/tools/web-search")) {
+    const payload = JSON.parse(body || "{}");
+    log({ hit: "web-search", auth, session, query: payload.query, count: payload.count, recency: payload.recency ?? null });
+    return json(res, {
+      provider: "mock",
+      query: payload.query ?? "",
+      results: [
+        { title: "模拟结果 1", url: "https://example.com/1", snippet: "这是模拟搜索摘要。" },
+        { title: "模拟结果 2", url: "https://example.com/2", content: "没有摘要时的正文" },
+      ],
+    });
+  }
+
   if (path.endsWith("/chat/completions")) {
     const payload = JSON.parse(body || "{}");
     const last = [...(payload.messages ?? [])].reverse().find((m) => m.role === "user");

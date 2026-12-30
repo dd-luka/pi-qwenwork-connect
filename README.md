@@ -30,10 +30,9 @@ pi 和 pi-web 共用同一套扩展，推荐官方入口（后续可同页更新
 
 ## 设置
 
-日常用设置页就够：**`/qwenwork config`** —— pi-web 在右侧面板开常驻 tab，终端里是同款表单。改一项存一项，即时生效。覆盖：限流重试与退避、请求超时、会话缓存上限、PAT（免浏览器登录，`QWENWORK_PAT` 的图形化替代）、调试开关、会话标题同步（默认关，只上传标题）、恢复默认。
+日常用设置页就够：**`/qwenwork config`** —— pi-web 在右侧面板开常驻 tab，终端里是同款表单。改一项存一项，即时生效。覆盖：联网搜索工具与搜索错峰间隔、429 重试与退避封顶、请求超时、会话缓存上限、同步会话标题（默认关）、诊断日志、恢复默认。PAT、设备码超时等凭据相关项不进设置页，写 `qwenwork.json` 或环境变量（无 UI 场景的免浏览器登录仍用 `QWENWORK_PAT`）。
 
 进阶项直接编辑 `<agent 目录>/qwenwork.json`（默认 `~/.pi/agent/qwenwork.json`）；环境变量 `QWENWORK_*` 优先级最高，留给容器 compose 与联调。常用键：
-
 | 键 | 默认 | 作用 |
 | --- | --- | --- |
 | `gateway` | `https://gateway.qwenwork.cn` | 覆盖网关（改了要重启会话进程） |
@@ -41,14 +40,19 @@ pi 和 pi-web 共用同一套扩展，推荐官方入口（后续可同页更新
 | `rateLimitMaxRetries` / `rateLimitMaxWaitMs` | 3 / 60000 | 429 自动重试次数（0=关）/ 单次退避封顶 |
 | `requestTimeoutMs` | 30000 | 普通请求超时 |
 | `debug` | 关 | 往 stderr 打脱敏诊断日志 |
+| `webSearch` | 关 | 联网搜索工具：向 pi 注册 `web_search` |
+| `webSearchMinIntervalMs` | 0 | 相邻搜索最小发送间隔，0=不隔 |
 
 完整键表、技术架构、实测结论与待办见 [docs/TECHNICAL-NOTES.md](docs/TECHNICAL-NOTES.md)。
+
+**联网搜索（默认关）**：开启后模型多一个 `web_search` 工具，检索词发送到千问办公云端搜索，拿回带 URL 的来源列表（前 70 字生效；可选 `max_results` 1–50、`time_range` day/week/month）。搜索不吃模型的 12 次/分限流窗；连续搜索常撞 429 再调「搜索最小间隔」。
 
 ## 注意点与边界
 
 - **积分显示是估算**：每条消息的消耗按倍率折算（基准 x1 = 输入 200 / 输出 800 / 缓存读 4 积分每百万 token），**真实扣费以千问办公账单为准**。「上轮消耗」等账单结算后才显示，未结算不会写 0。实测夜间疑似半价折扣，起止与覆盖模型未确认，确认前估算按全价、夜间会偏高约一倍。
 - **限流按「账号+模型」60s 滑窗**，每模型 12 次/分钟（同账号其它会话、桌面端共用）。插件按服务端 `retry_after` 自动退避重发，仅在尚未吐出内容时重试；被拒请求不占窗口，换模型不受牵连。
 - **查账有界重试**（5s→30s→60s→120s），429/401/403 暂停该会话查账 60s 但不丢数据。
+- **搜索费不进出轮次账**：真网关实测（轮询至 5min）共用 turnId 服务端也不把搜索归集进按轮账本，搜索自己的 id 不结算；若站点日后滞后/批量计搜索费，以账单页为准，状态栏不会显示它。
 - PAT 无人值守分支只做了单测，**未用真 PAT 实测**。
 - 目录里的 `protocol: anthropic` 不映射为原生协议（pi 会绕开插件直连导致 404），统一走 `openai-completions`；`protocolOverride` 是显式逃生门，未实测。
 - pi-web 的 provider 图标由 pi-web 自己决定，`qwenwork` 显示为字母 `Q` 方框。
@@ -57,9 +61,9 @@ pi 和 pi-web 共用同一套扩展，推荐官方入口（后续可同页更新
 ## 开发
 
 ```bash
-npm install && npm test   # 44 项自检，假网关，不碰真账号
+npm install && npm test   # 56 项自检，假网关，不碰真账号；其余脚本用途见 test/README.md
 ```
 
 ## 致谢
 
-协议细节与整体实现参考 DSH 插件 **[qwenwork-connect](https://github.com/AlaIchhe/dsh-qwenwork-connect)**（设备码 / PAT 登录、T1 续期、桌面会话 mint、MaaS 流式转发）；本项目将其移植到 pi 扩展 API，并针对 pi-web 单进程多会话做了 T2 会话隔离与有界缓存。设置页 tab 依 [pi-web ADR 0008](https://github.com/agegr/pi-web)（web plugins）实现。
+协议细节与整体实现参考 DSH 插件 **[qwenwork-connect](https://github.com/AlaIchhe/dsh-qwenwork-connect)**（设备码 / PAT 登录、T1 续期、桌面会话 mint、MaaS 流式转发、联网搜索端点契约）；本项目将其移植到 pi 扩展 API，并针对 pi-web 单进程多会话做了 T2 会话隔离与有界缓存。设置页 tab 依 [pi-web ADR 0008](https://github.com/agegr/pi-web)（web plugins）实现。

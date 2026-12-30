@@ -122,6 +122,25 @@ export interface ProviderRegistration {
 
 export interface ExtensionAPI {
   registerProvider(provider: string, config: ProviderRegistration): void;
+  registerTool?(definition: {
+    name: string;
+    label?: string;
+    description?: string;
+    promptSnippet?: string;
+    promptGuidelines?: string[];
+    defaultActive?: boolean;
+    parameters: Record<string, unknown>;
+    execute(
+      toolCallId: string,
+      params: Record<string, unknown>,
+      signal: AbortSignal | undefined,
+      onUpdate: unknown,
+      ctx: ExtensionContext,
+    ): Promise<{ content: Array<{ type: string; text?: string }>; details?: unknown }>;
+    [key: string]: unknown;
+  }): void;
+  getActiveTools?(): string[];
+  setActiveTools?(names: readonly string[]): void;
   registerCommand(
     name: string,
     options: {
