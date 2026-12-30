@@ -30,6 +30,17 @@ export function normalizeTitle(raw: string): string {
 const synced = new Map<string, string>();
 const inflight = new Map<string, { name: string; task: Promise<boolean> }>();
 
+/** 同名去重缓存必须有界：pi-web 是长期单进程，不能按会话数一直涨 */
+function rememberSynced(uuid: string, name: string): void {
+  synced.delete(uuid);
+  synced.set(uuid, name);
+  while (synced.size > CONFIG.maxCachedSessions) {
+    const oldest = synced.keys().next().value;
+    if (oldest === undefined) break;
+    synced.delete(oldest);
+  }
+}
+
 /** 非 2xx 也拿状态码：requestJson 会把 HTTP 错误包成带 status 的 QwenError */
 type Outcome = { status: number; data: unknown };
 async function attempt(promise: Promise<{ status: number; data: unknown }>): Promise<Outcome | null> {
@@ -80,7 +91,7 @@ async function send(options: {
     }
   }
   const ok = result !== null && result.status >= 200 && result.status < 300;
-  if (ok) synced.set(sessionUuid, name);
+  if (ok) rememberSynced(sessionUuid, name);
   else log("titlesync", `未同步 status=${result?.status ?? "network"}`);
   return ok;
 }

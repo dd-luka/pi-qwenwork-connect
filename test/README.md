@@ -2,7 +2,7 @@
 
 | 文件 | 什么时候用 |
 | --- | --- |
-| `selftest.ts` | `npm test`。56 项自检：假 fetch / 假网关 / 注入时钟，**不碰真账号**，CI 门禁 |
+| `selftest.ts` | `npm test`。61 项自检：假 fetch / 假网关 / 注入时钟，**不碰真账号**，CI 门禁 |
 | `mock-gateway.mjs` | 假网关 HTTP 服务（凭据→目录→mint→对话→搜索→账单全端点），配合下一条用 |
 | `smoke-in-container.sh` | 容器内「假网关 + 真 pi」三条链路端到端：`docker exec pi-dev sh /work/qwenwork-connect/test/smoke-in-container.sh` |
 | `login-cli.ts` | 容器/无 UI 环境手跑设备码登录并写 auth.json（pi 原生 `/login qwenwork` 不可用时的替代） |

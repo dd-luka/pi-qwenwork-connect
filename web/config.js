@@ -77,14 +77,7 @@ export default function configCard(initial) {
     for (const g of props.groups) {
       const box = h("section", "qw-group");
       box.append(h("div", "qw-group-title", g.name));
-      for (const r of g.rows.filter((x) => !x.advanced)) fieldRow(box, r);
-      const adv = g.rows.filter((x) => x.advanced);
-      if (adv.length) {
-        const d = h("details");
-        d.append(h("summary", "qw-group-title", "高级"));
-        for (const r of adv) fieldRow(d, r);
-        box.append(d);
-      }
+      for (const r of g.rows) fieldRow(box, r);
       el.append(box);
     }
 
@@ -118,8 +111,7 @@ export default function configCard(initial) {
 .qw-toggle:focus-visible + .qw-switch { outline: 2px solid var(--accent); outline-offset: 2px; }
 .qw-toggle:disabled + .qw-switch { opacity: .45; }
 .qw-notice { padding: 6px 10px; border-radius: 8px; background: var(--bg-hover); }
-.qw-file { color: var(--text-muted); font-size: 11px; }
-summary { cursor: pointer; }`;
+.qw-file { color: var(--text-muted); font-size: 11px; }`;
     el.append(style);
   };
 

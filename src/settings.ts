@@ -7,7 +7,7 @@
  * 写文件保留未知键（含 PAT 与上面那些），保存即 reloadFileConfig 生效。
  */
 
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CONFIG, agentDir, reloadFileConfig } from "./config.ts";
 
@@ -21,7 +21,6 @@ export interface FieldMeta {
   defaultValue: number | boolean;
   min?: number;
   max?: number;
-  advanced?: boolean;
   envVar: string;
   hint?: string;
 }
@@ -42,12 +41,25 @@ export function settingsFilePath(): string {
   return join(agentDir(), SETTINGS_FILE);
 }
 
+/** 文件不存在视为空配置；存在但读不了或不是合法 JSON 必须抛错，不能当空配置写回覆盖 */
 function readFile(): Record<string, unknown> {
+  let text: string;
   try {
-    const parsed = JSON.parse(readFileSync(settingsFilePath(), "utf8")) as unknown;
-    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : {};
+    text = readFileSync(settingsFilePath(), "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw error;
+  }
+  const parsed: unknown = JSON.parse(text);
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("根节点不是 JSON 对象");
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function readFileOrEmpty(): Record<string, unknown> {
+  try {
+    return readFile();
   } catch {
     return {};
   }
@@ -56,10 +68,13 @@ function readFile(): Record<string, unknown> {
 function writeFile(values: Record<string, unknown>): void {
   const dir = agentDir();
   mkdirSync(dir, { recursive: true });
-  // 文件里可能有 PAT：收紧权限到 0600
+  // 文件里可能有 PAT：收紧权限到 0600（已有文件也要 chmod，mode 只在新建时生效）
   writeFileSync(settingsFilePath(), `${JSON.stringify(values, null, 2)}\n`, { mode: 0o600 });
+  chmodSync(settingsFilePath(), 0o600);
   reloadFileConfig();
 }
+
+const corruptFileMessage = (): string => `配置文件 ${settingsFilePath()} 不是合法 JSON，未写入`;
 
 /** 校验并归一化一个值；不合法返回 error 文案 */
 export function validate(meta: FieldMeta, raw: unknown): { value?: number | boolean; error?: string } {
@@ -82,30 +97,33 @@ export function setValue(key: string, raw: unknown): string | null {
   if (!meta) return `未知设置项 ${key}`;
   const { value, error } = validate(meta, raw);
   if (error) return error;
-  const values = readFile();
+  let values: Record<string, unknown>;
+  try {
+    values = readFile();
+  } catch {
+    return corruptFileMessage();
+  }
   values[key] = value;
   writeFile(values);
   return null;
 }
 
-export function setPat(token: string | null | undefined): void {
-  const values = readFile();
-  const trimmed = typeof token === "string" ? token.trim() : "";
-  if (trimmed === "") delete values.personalAccessToken;
-  else values.personalAccessToken = trimmed;
-  writeFile(values);
-}
-
 /** 恢复默认：只清界面管理的键，PAT 与文件里其它手工键（gateway 等）保留 */
-export function resetDefaults(): void {
-  const values = readFile();
+export function resetDefaults(): string | null {
+  let values: Record<string, unknown>;
+  try {
+    values = readFile();
+  } catch {
+    return corruptFileMessage();
+  }
   for (const meta of FIELDS) delete values[meta.key];
   writeFile(values);
+  return null;
 }
 
 /** web card / TUI 共用的渲染快照。notice 是上一次操作的回执文案 */
 export function snapshot(notice?: string): Record<string, unknown> {
-  const file = readFile();
+  const file = readFileOrEmpty();
   const rows = FIELDS.map((meta) => {
     const effective = (CONFIG as Record<string, unknown>)[meta.key];
     const envLocked = (process.env[meta.envVar] ?? "").trim() !== "";
@@ -114,7 +132,6 @@ export function snapshot(notice?: string): Record<string, unknown> {
       label: meta.label,
       group: meta.group,
       type: meta.type,
-      advanced: meta.advanced === true,
       hint: meta.hint ?? null,
       value: effective,
       defaultValue: meta.defaultValue,

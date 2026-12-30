@@ -232,6 +232,9 @@ export async function requestJson<T = unknown>(
     clientErrorCodes?: Record<number, QwenErrorCode>;
   } = {},
 ): Promise<JsonResult<T>> {
+  if (options.signal?.aborted) {
+    throw new QwenError("aborted", `${label} 已取消`);
+  }
   const timeoutMs = options.timeoutMs ?? CONFIG.requestTimeoutMs;
   const controller = new AbortController();
   const timer = setTimeout(

@@ -125,8 +125,7 @@ async function openSettings(pi: ExtensionAPI, ctx: ExtensionContext): Promise<vo
       return settle("已清除 T2 缓存");
     }
     if (id === "reset") {
-      resetDefaults();
-      return settle("已恢复默认（PAT 保留）");
+      return settle(resetDefaults() ?? "已恢复默认（PAT 保留）");
     }
     if (id === "refresh") {
       notice = "刷新中…";
@@ -338,6 +337,8 @@ export default function activate(pi: ExtensionAPI, deps: ActivateDeps = {}): voi
   /** 每个会话当前最新一轮的 turnId；旧轮轮询据此丢弃自己的结果 */
   const activeTurnId = new Map<string, string>();
   const billingPausedUntil = new Map<string, number>();
+  /** 每次刷新余额递增；旧请求回来后序号对不上就丢弃，避免切走模型后把状态栏画回来 */
+  const balanceReq = new Map<string, number>();
   const prune = <T>(map: Map<string, T>): void => {
     while (map.size > CONFIG.maxCachedSessions) {
       const oldest = map.keys().next().value;
@@ -357,6 +358,9 @@ export default function activate(pi: ExtensionAPI, deps: ActivateDeps = {}): voi
   };
   const refreshBalance = (ctx: ExtensionContext): void => {
     const sid = sessionIdOf(ctx);
+    const seq = (balanceReq.get(sid) ?? 0) + 1;
+    balanceReq.set(sid, seq);
+    prune(balanceReq);
     if ((ctx.model as { provider?: string } | undefined)?.provider !== PROVIDER_ID) {
       balanceState.delete(sid);
       activeTurnId.delete(sid);
@@ -365,6 +369,7 @@ export default function activate(pi: ExtensionAPI, deps: ActivateDeps = {}): voi
     readT1(ctx)
       .then((token) => fetchBalance({ token }))
       .then((balance) => {
+        if (balanceReq.get(sid) !== seq) return;
         if (balance === null || balance.remaining === null) balanceState.delete(sid);
         else {
           balanceState.set(sid, {
@@ -377,6 +382,7 @@ export default function activate(pi: ExtensionAPI, deps: ActivateDeps = {}): voi
         renderBalance(ctx, sid);
       })
       .catch((error) => {
+        if (balanceReq.get(sid) !== seq) return;
         log("balance", describeError(error));
         balanceState.delete(sid);
         putBalance(ctx);

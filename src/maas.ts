@@ -218,6 +218,18 @@ export async function acquireT2(params: {
   const inFlight = force ? undefined : flights.get(desktopUuid);
   if (inFlight !== undefined) return inFlight;
 
+  // 切账号后 lastIdentity 已变：旧 flight 回来时不得再读写新账号的缓存
+  const ownAccount = (): boolean => lastIdentity === identity;
+  const dropOwn = (): void => {
+    if (ownAccount()) cache.delete(desktopUuid);
+  };
+  const storeOwn = (entry: CacheEntry): void => {
+    if (!ownAccount()) return;
+    cache.delete(desktopUuid);
+    cache.set(desktopUuid, entry);
+    prune();
+  };
+
   const flight = (async (): Promise<T2Credential> => {
     if (existing !== undefined && asNonEmptyString(existing.credential.access) !== null) {
       try {
@@ -226,19 +238,17 @@ export async function acquireT2(params: {
           signal: params.signal,
           fetchImpl: params.fetchImpl,
         });
-        cache.delete(desktopUuid);
-        cache.set(desktopUuid, { credential: rotated });
-        prune();
+        storeOwn({ credential: rotated });
         return rotated;
       } catch (error) {
         if (error instanceof QwenError && error.code === "mint_failed") {
-          cache.delete(desktopUuid);
+          dropOwn();
         } else {
           // 轮换临时故障：旧令牌还没真过期就沿用并静默 30 秒，别把请求打死
           const stillValid =
             existing.credential.expiresAtMs === null ||
             existing.credential.expiresAtMs > (params.now ?? Date.now());
-          cache.set(desktopUuid, { credential: existing.credential, retryAfterMs: Date.now() + 30_000 });
+          storeOwn({ credential: existing.credential, retryAfterMs: Date.now() + 30_000 });
           if (stillValid) return existing.credential;
         }
       }
@@ -249,9 +259,7 @@ export async function acquireT2(params: {
       signal: params.signal,
       fetchImpl: params.fetchImpl,
     });
-    cache.delete(desktopUuid);
-    cache.set(desktopUuid, { credential: minted });
-    prune();
+    storeOwn({ credential: minted });
     return minted;
   })();
 
@@ -259,7 +267,7 @@ export async function acquireT2(params: {
   try {
     return await flight;
   } finally {
-    flights.delete(desktopUuid);
+    if (flights.get(desktopUuid) === flight) flights.delete(desktopUuid);
   }
 }
 

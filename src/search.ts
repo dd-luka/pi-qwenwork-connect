@@ -118,8 +118,12 @@ export async function runWebSearch(params: {
       signal: params.signal,
       fetchImpl: params.fetchImpl,
     });
-    const wait = gateUntilMs - Date.now();
-    if (wait > 0) await sleep(wait, params.signal);
+    // 醒来后重新抢闸门：并发的搜索都在等同一个时刻时，只有抢到槽位的先发
+    for (;;) {
+      const wait = gateUntilMs - Date.now();
+      if (wait <= 0) break;
+      await sleep(wait, params.signal);
+    }
     gateUntilMs = Date.now() + CONFIG.webSearchMinIntervalMs;
     const url = `${t2.baseUrl.replace(/\/+$/, "")}${SEARCH_PATH}`;
     log("search", JSON.stringify(Array.from(query).slice(0, 12)).slice(0, 40), `count=${count}`);

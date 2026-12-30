@@ -41,6 +41,9 @@ jobs:
             exit 1
           fi
 
+      - name: Test
+        run: npm ci && npm test
+
       # 无构建步骤:发布的是 .ts 源码,pi 侧直接加载。
       # trusted publisher 已授权 “publish directly”，所以直接发布，无人工 approve。
       - name: Publish

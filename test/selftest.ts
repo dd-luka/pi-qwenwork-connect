@@ -9,18 +9,18 @@
 
 import assert from "node:assert/strict";
 
-import { buildAuthorizeUrl, buildRefreshBody, credentialFromPoll, exchangePat, pollDeviceToken } from "../src/auth.ts";
+import { buildAuthorizeUrl, buildRefreshBody, credentialFromPoll, exchangePat, pollDeviceToken, refreshT1 } from "../src/auth.ts";
 import { cachedModels, modelDisplayName, parseCatalogPayload, fetchCatalog, resetCatalogCache, thinkingLevelMapOf, toProviderModels } from "../src/catalog.ts";
 import { CONFIG, PATHS, overrideConfig, reloadFileConfig } from "../src/config.ts";
-import { friendlyError, QwenError, parseRateLimit } from "../src/http.ts";
+import { friendlyError, QwenError, parseRateLimit, requestJson } from "../src/http.ts";
 import { acquireQuotaSlot, acquireT2, beginTurn, clearT2Cache, drainTurnRequestIds, invalidateT2, maasHeaders, noteAccountRateLimit, normalizeDesktopSessionUuid, normalizeMaasBaseUrl, rateLimitKey, t2CacheStats, turnTransportContext } from "../src/maas.ts";
 import { streamQwenwork } from "../src/stream.ts";
 import { composeBalanceStatus, fetchBalance, fetchTurnCredits, parseBalance } from "../src/billing.ts";
 import { normalizeTitle, syncSessionTitle } from "../src/titlesync.ts";
 import { runWebSearch, webSearchResultText } from "../src/search.ts";
-import { resetDefaults, setPat, setValue, snapshot } from "../src/settings.ts";
+import { resetDefaults, setValue, snapshot } from "../src/settings.ts";
 import type { FetchLike } from "../src/types.ts";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -92,6 +92,20 @@ test("轮询：nonce 不匹配视为串号，直接拒", async () => {
   );
 });
 
+test("轮询：网络抖动和 5xx/429 继续等，出 token 才收", async () => {
+  let calls = 0;
+  const fetchImpl: FetchLike = async () => {
+    calls += 1;
+    if (calls === 1) throw new Error("ECONNRESET");
+    if (calls === 2) return new Response("bad gateway", { status: 502 });
+    if (calls === 3) return new Response("slow down", { status: 429 });
+    return jsonResponse({ token: "T1" });
+  };
+  const payload = await pollDeviceToken({ nonce: "N", verifier: "V", challenge: "C", fetchImpl, intervalMs: 1, timeoutMs: 2000 });
+  assert.equal(payload.token, "T1");
+  assert.equal(calls, 4);
+});
+
 // --- 2. PAT 与续期 ---
 test("PAT 换取 T1", async () => {
   let seen: Record<string, unknown> = {};
@@ -105,6 +119,30 @@ test("PAT 换取 T1", async () => {
   assert.equal(credential.access, "T1");
   assert.equal(credential.loginMethod, "pat");
   assert.equal(credential.userId, "U1");
+});
+
+test("T1 续期：换到新令牌并保留身份，401 视为凭据被拒", async () => {
+  const seen: Array<{ url: string; body: Record<string, unknown> }> = [];
+  const fetchImpl: FetchLike = async (url, init) => {
+    seen.push({ url, body: JSON.parse(String(init?.body)) });
+    return jsonResponse({ device_token: "T1-new", refresh_token: "R-new", expires_in: 3600 });
+  };
+  const before = Date.now();
+  const next = await refreshT1({
+    credential: { access: "T1-old", refresh: "R-old", expires: before, teamId: "team-1", machineId: "M" },
+    fetchImpl,
+  });
+  assert.equal(next.access, "T1-new");
+  assert.equal(next.refresh, "R-new");
+  assert.equal(next.teamId, "team-1");
+  assert.ok(next.expires > before);
+  assert.equal(seen[0]!.url, `${CONFIG.gateway}${PATHS.deviceRefresh}`);
+  assert.equal(seen[0]!.body.team_id, "team-1");
+  const rejectFetch: FetchLike = async () => new Response("unauthorized", { status: 401 });
+  await assert.rejects(
+    () => refreshT1({ credential: { access: "T1-old", refresh: "R-old", expires: 0 }, fetchImpl: rejectFetch }),
+    (error: unknown) => error instanceof QwenError && error.code === "refresh_rejected",
+  );
 });
 
 test("续期请求体：个人版不带 team_id", () => {
@@ -143,6 +181,48 @@ const makeGateway = (calls: { mint: number }): FetchLike =>
     }
     return new Response("nope", { status: 500 });
   };
+
+test("换账号后，旧账号在途的 T2 mint 不会写回缓存", async () => {
+  clearT2Cache();
+  let releaseOld: () => void = () => {};
+  const oldFetch: FetchLike = async (url, init) => {
+    if (!url.endsWith("/api/desktop-sessions")) throw new Error(`unexpected url: ${url}`);
+    const body = JSON.parse(String(init?.body)) as { session_id: string };
+    return new Promise<Response>((resolve) => {
+      releaseOld = () =>
+        resolve(jsonResponse({
+          access_token: "T2-old",
+          session_id: body.session_id,
+          base_url: "https://maas.example.com",
+          ttl_ms: 1_800_000,
+          expires_at_ms: Date.now() + 1_800_000,
+        }));
+    });
+  };
+  const newFetch: FetchLike = async (url, init) => {
+    if (!url.endsWith("/api/desktop-sessions")) throw new Error(`unexpected url: ${url}`);
+    const body = JSON.parse(String(init?.body)) as { session_id: string };
+    return jsonResponse({
+      access_token: "T2-new",
+      session_id: body.session_id,
+      base_url: "https://maas.example.com",
+      ttl_ms: 1_800_000,
+      expires_at_ms: Date.now() + 1_800_000,
+    });
+  };
+  try {
+    const oldPromise = acquireT2({ t1: "T1-old", sessionId: "acct-switch", fetchImpl: oldFetch });
+    await new Promise((resolve) => setImmediate(resolve));
+    const fresh = await acquireT2({ t1: "T1-new", sessionId: "acct-switch", fetchImpl: newFetch });
+    assert.equal(fresh.access, "T2-new");
+    releaseOld();
+    assert.equal((await oldPromise).access, "T2-old");
+    const cached = await acquireT2({ t1: "T1-new", sessionId: "acct-switch", fetchImpl: newFetch });
+    assert.equal(cached.access, "T2-new", "旧账号的 T2 不该覆盖缓存");
+  } finally {
+    clearT2Cache();
+  }
+});
 
 test("acquireT2：同会话复用，换会话另开", async () => {
   clearT2Cache();
@@ -338,6 +418,21 @@ test("streamQwenwork：mint + /v1/chat/completions + T2 头", async () => {
 });
 
 // --- 6. 报错文案 ---
+test("requestJson：已中止的 signal 不发请求", async () => {
+  const ac = new AbortController();
+  ac.abort();
+  let called = 0;
+  await assert.rejects(
+    () =>
+      requestJson("x", "https://example.test", {}, {
+        signal: ac.signal,
+        fetchImpl: async () => ((called += 1), new Response("{}")),
+      }),
+    (error: unknown) => error instanceof QwenError && error.code === "aborted",
+  );
+  assert.equal(called, 0, "已取消的请求不该发出");
+});
+
 test("友好报错分类", () => {
   assert.match(friendlyError("HTTP 429 Too Many Requests"), /限流/);
   assert.match(friendlyError("insufficient quota"), /额度不足/);
@@ -715,6 +810,41 @@ test("积分状态栏：当前模型不是千问办公时清空，不取密钥�
   assert.ok(status.length >= 1, "没调 setStatus");
   assert.ok(status.every((s) => s === undefined), `非千问办公模型该清空，实际 ${JSON.stringify(status)}`);
   assert.equal(keyTouched, false, "不该去取密钥");
+});
+
+test("积分状态栏：切走模型后，在途的旧余额请求不覆盖状态栏", async () => {
+  const events: Array<[string, (d: unknown, c: unknown) => void]> = [];
+  activate({
+    registerProvider: () => {},
+    registerCommand: () => {},
+    on: (event: string, fn: (d: unknown, c: unknown) => void) => void events.push([event, fn]),
+  } as never);
+  const savedFetch = globalThis.fetch;
+  let release: () => void = () => {};
+  try {
+    globalThis.fetch = (async () =>
+      new Promise<Response>((resolve) => {
+        release = () => resolve(jsonResponse({ data: { quota: { remaining: 50, exceeded: false } } }));
+      })) as typeof fetch;
+    const status: Array<string | undefined> = [];
+    const ctx = {
+      model: { provider: "qwenwork" },
+      ui: { setStatus: (_id: string, text?: string) => void status.push(text) },
+      sessionManager: { getSessionId: () => "s-balance-race" },
+      modelRegistry: { getApiKeyForProvider: async () => "T1" },
+    };
+    const fire = (event: string, c: unknown): void => {
+      for (const [e, fn] of events) if (e === event) fn(undefined, c);
+    };
+    fire("session_start", ctx);
+    await new Promise((resolve) => setImmediate(resolve));
+    fire("model_select", { ...ctx, model: { provider: "deepseek" } });
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(status.at(-1), undefined, `切走模型后不该再画余额：${JSON.stringify(status)}`);
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
 });
 
 test("按轮账本：负数=已结算，零/正/404=未结算", async () => {
@@ -1266,32 +1396,38 @@ test("设置页：即时保存、校验、重置只清界面键（PAT 与手工�
   const saved = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = dir;
   try {
-    writeFileSync(join(dir, "qwenwork.json"), JSON.stringify({ gateway: "http://my-gw", personalAccessToken: "pat-1" }));
+    const path = join(dir, "qwenwork.json");
+    writeFileSync(path, JSON.stringify({ gateway: "http://my-gw", personalAccessToken: "pat-1" }));
+    chmodSync(path, 0o644);
     assert.equal(setValue("rateLimitMaxRetries", "0"), null);
+    assert.equal(statSync(path).mode & 0o777, 0o600, "已有配置文件也要收紧到 0600");
     assert.equal(CONFIG.rateLimitMaxRetries, 0, "写文件后应即时生效");
-    let file = JSON.parse(readFileSync(join(dir, "qwenwork.json"), "utf8"));
+    let file = JSON.parse(readFileSync(path, "utf8"));
     assert.equal(file.gateway, "http://my-gw", "UI 外的键不能被抹掉");
     assert.ok(setValue("maxCachedSessions", "-5")?.includes("最小"));
     assert.ok(setValue("debug", "banana") !== null);
     assert.equal(setValue("debug", true), null);
     assert.equal(CONFIG.debug, true);
-    setPat(null);
-    setPat("  "); // 空串 = 清除，不写入
-    file = JSON.parse(readFileSync(join(dir, "qwenwork.json"), "utf8"));
-    assert.equal(file.personalAccessToken, undefined);
-    resetDefaults();
-    file = JSON.parse(readFileSync(join(dir, "qwenwork.json"), "utf8"));
+    assert.equal(resetDefaults(), null);
+    file = JSON.parse(readFileSync(path, "utf8"));
     assert.equal(file.rateLimitMaxRetries, undefined);
     assert.equal(file.gateway, "http://my-gw", "重置保留手工键");
+    assert.equal(file.personalAccessToken, "pat-1", "重置保留 PAT");
     assert.equal(CONFIG.rateLimitMaxRetries, 3, "重置后回到默认");
-    setPat("pat-2");
     const snap = snapshot("测试回执") as Record<string, unknown>;
     assert.equal(snap.title, "千问办公 · 设置");
     assert.equal(snap.notice, "测试回执");
     const groups = snap.groups as Array<{ rows: Array<Record<string, unknown>> }>;
     assert.ok(groups.some((g) => g.rows.some((r) => r.key === "debug")));
     assert.ok(!groups.some((g) => g.rows.some((r) => String(r.key).match(/gateway|baseSuffix|deviceType|protocolOverride|catalogTtlMs/))), "连接/目录组不进设置页");
-    assert.ok(!JSON.stringify(snap).includes("pat-2"), "快照不得带出 PAT 明文");
+    assert.ok(!JSON.stringify(snap).includes("pat-1"), "快照不得带出 PAT 明文");
+
+    // 文件损坏时拒绝写入，绝不能把原文件清成只剩一个键
+    const broken = '{ "gateway": "http://my-gw", }';
+    writeFileSync(path, broken);
+    assert.ok(setValue("debug", true)?.includes("不是合法 JSON"), "坏文件应拒绝保存");
+    assert.ok(resetDefaults()?.includes("不是合法 JSON"), "坏文件应拒绝重置");
+    assert.equal(readFileSync(path, "utf8"), broken, "坏文件不能被覆盖");
   } finally {
     if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = saved;
     rmSync(dir, { recursive: true, force: true });
@@ -1513,15 +1649,21 @@ test("搜索 429：按 retry_after 等待重试一次，仍限流则报限流文
   assert.ok(Date.now() - started >= 10);
 });
 
-test("搜索错峰：webSearchMinIntervalMs 拉开相邻请求", async () => {
+test("搜索错峰：webSearchMinIntervalMs 拉开相邻（含并发）请求", async () => {
   clearT2Cache();
   overrideConfig("webSearchMinIntervalMs", "150");
   try {
-    const fetchImpl = gatewayWithSearch(() => jsonResponse({ results: [{ title: "t", url: "https://t" }] }));
-    const t0 = Date.now();
-    await runWebSearch({ t1: "T1", piSessionId: "s-gate", query: "q1", fetchImpl });
-    await runWebSearch({ t1: "T1", piSessionId: "s-gate", query: "q2", fetchImpl });
-    assert.ok(Date.now() - t0 >= 140, "第二条搜索应等够间隔");
+    const times: number[] = [];
+    const fetchImpl = gatewayWithSearch(() => {
+      times.push(Date.now());
+      return jsonResponse({ results: [{ title: "t", url: "https://t" }] });
+    });
+    await Promise.all([
+      runWebSearch({ t1: "T1", piSessionId: "s-gate", query: "q1", fetchImpl }),
+      runWebSearch({ t1: "T1", piSessionId: "s-gate", query: "q2", fetchImpl }),
+    ]);
+    assert.equal(times.length, 2);
+    assert.ok(times[1]! - times[0]! >= 140, `并发搜索也应隔开，实际 ${times[1]! - times[0]!}ms`);
   } finally {
     overrideConfig("webSearchMinIntervalMs", null);
   }

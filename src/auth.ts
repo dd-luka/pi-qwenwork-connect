@@ -116,14 +116,13 @@ export async function pollDeviceToken(params: {
       text = await response.text();
     } catch (error) {
       if (params.signal?.aborted) throw new QwenError("aborted", "登录已取消", { cause: error });
-      throw new QwenError("network", `设备授权轮询网络失败：${redact(error, 200)}`, {
-        cause: error,
-        retryable: true,
-      });
+      // 单次网络抖动不等于登录失败：等下一个轮询间隔继续，直到 deadline
+      await sleep(intervalMs, params.signal);
+      continue;
     }
     lastStatus = status;
 
-    if (status === 404) {
+    if (status === 404 || status === 429 || status >= 500) {
       await sleep(intervalMs, params.signal);
       continue;
     }
