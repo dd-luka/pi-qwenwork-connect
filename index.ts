@@ -7,7 +7,7 @@
 
 import { cachedModels, fetchCatalog, resetCatalogCache, toProviderModels } from "./src/catalog.ts";
 import { CONFIG, PROVIDER_ID, log } from "./src/config.ts";
-import { QwenError, redact } from "./src/http.ts";
+import { QwenError, parseRateLimit, redact } from "./src/http.ts";
 import { acquireT2, beginTurn, clearT2Cache, drainTurnRequestIds, normalizeDesktopSessionUuid, t2CacheStats } from "./src/maas.ts";
 import { exchangePat, loginWithDeviceCode, refreshT1 } from "./src/auth.ts";
 import { hintFirstRun } from "./src/first-run.ts";
@@ -37,6 +37,18 @@ const say = (ctx: unknown, text: string): void => {
 
 const describeError = (error: unknown): string =>
   error instanceof QwenError ? `${error.code}: ${error.message}` : redact(String(error), 300);
+
+/**
+ * 重查轮次拖一点随机偏移：同一账号的多个会话可能几乎同时结算，重试时间点不要完全对齐。
+ * 首轮（5s）不拖，保持“轮次刚结束就尽快拿到上轮消耗”。查账走站点配额，不占大模型的 12 次/分钟窗口。
+ */
+const jitter = (ms: number): number => ms + Math.floor(Math.random() * Math.min(5_000, ms * 0.2));
+
+/** 查账被 429：服务端给了 retry_after 就听它的，否则沿用 60s 暂停 */
+const billingBackoffMs = (error: unknown): number => {
+  const hint = parseRateLimit(describeError(error))?.retryAfterMs;
+  return hint === null || hint === undefined ? 60_000 : Math.min(Math.max(hint, 5_000), 120_000);
+};
 
 export interface ActivateDeps {
   /** 测试注入：默认 setTimeout(...).unref() */
@@ -235,17 +247,21 @@ export default function activate(pi: ExtensionAPI, deps: ActivateDeps = {}): voi
               );
             }
             let rateLimited = false;
+            let rateLimitedError: unknown = null;
             for (const result of results) {
               if (result.status === "fulfilled") {
                 if (result.value.credits !== null) settled.set(result.value.id, result.value.credits);
               } else {
                 log("billing", describeError(result.reason));
                 const status = result.reason instanceof QwenError ? result.reason.status : undefined;
-                if (status === 401 || status === 403 || status === 429) rateLimited = true;
+                if (status === 401 || status === 403 || status === 429) {
+                  rateLimited = true;
+                  if (status === 429 && rateLimitedError === null) rateLimitedError = result.reason;
+                }
               }
             }
             if (rateLimited) {
-              billingPausedUntil.set(sid, now() + 60_000);
+              billingPausedUntil.set(sid, now() + (rateLimitedError === null ? 60_000 : billingBackoffMs(rateLimitedError)));
               prune(billingPausedUntil);
             }
             pending = pending.filter((id) => !settled.has(id));
@@ -259,7 +275,7 @@ export default function activate(pi: ExtensionAPI, deps: ActivateDeps = {}): voi
           attempt += 1;
           if (pending.length === 0 || attempt >= TURN_POLL_OFFSETS_MS.length) return;
           const delay = Math.max(0, settledAt + TURN_POLL_OFFSETS_MS[attempt]! - now());
-          setTimer(() => void runRound(), delay);
+          setTimer(() => void runRound(), attempt === 0 ? delay : jitter(delay));
         };
         setTimer(() => void runRound(), Math.max(0, settledAt + TURN_POLL_OFFSETS_MS[0]! - now()));
       })

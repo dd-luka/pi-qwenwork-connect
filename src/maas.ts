@@ -325,6 +325,44 @@ export function drainTurnRequestIds(sessionUuid: string): string[] {
   return ids ? [...ids] : [];
 }
 
+/**
+ * 账户级限流闸门。千问的 LLM 限流按账号计（60s 滑窗）而不按会话：pi-web 单进程多会话
+ * 与桌面端共用同一账号，撞墙后各自重试会互相踩，所以同账号的推理请求共用一个「下次可发时刻」。
+ * 按 T1 的 credentialId 分键，换账号自然重置（会话级缓存必须分键，这里本来就该共享）。
+ */
+const quotaGates = new Map<string, number>();
+
+/** 记录一次限流：该账号在 retryAfterMs 内不再发推理请求（带小抖动，避免同一毫秒一起放行） */
+export function noteAccountRateLimit(accountKey: string, retryAfterMs: number): void {
+  const base = Math.max(Date.now(), quotaGates.get(accountKey) ?? 0);
+  quotaGates.set(accountKey, base + Math.max(0, retryAfterMs) + Math.floor(Math.random() * 150));
+  while (quotaGates.size > CONFIG.maxCachedSessions) {
+    const oldest = quotaGates.keys().next().value;
+    if (oldest === undefined) break;
+    quotaGates.delete(oldest);
+  }
+}
+
+/** 等到该账号的闸门放行（上限 rateLimitMaxWaitMs；signal 中止则提前放行），返回实际等待毫秒 */
+export async function acquireQuotaSlot(accountKey: string, signal?: AbortSignal): Promise<number> {
+  const until = quotaGates.get(accountKey) ?? 0;
+  const waitMs = Math.min(Math.max(0, until - Date.now()), CONFIG.rateLimitMaxWaitMs);
+  if (waitMs === 0 || signal?.aborted === true) return 0;
+  const started = Date.now();
+  await new Promise<void>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, waitMs);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+  return Date.now() - started;
+}
+
 /** MaaS 推理头（Authorization 由 pi-ai 按 apiKey 自己加，这里不碰） */
 export function maasHeaders(params: {
   sessionId: string;

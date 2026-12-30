@@ -21,6 +21,8 @@ export interface CatalogModel {
   maxTokens: number;
   billingRate: number | null;
   isDefault: boolean;
+  /** pi 思考档 → 服务端 reasoning_effort 取值；null = 该档不支持，pi 会从选择列表里隐藏 */
+  thinkingLevelMap: Record<string, string | null>;
 }
 
 export interface CatalogSnapshot {
@@ -98,6 +100,10 @@ export function parseCatalogPayload(payload: unknown): CatalogModel[] {
     const thinkingConfig = isRecord(item.thinking_config ?? item.thinkingConfig)
       ? (item.thinking_config ?? item.thinkingConfig)
       : {};
+    const policy = isRecord(item.thinking_policy ?? item.thinkingPolicy)
+      ? (item.thinking_policy ?? item.thinkingPolicy)
+      : null;
+    const policyLevels = policy !== null && isRecord(policy.levels) ? policy.levels : {};
 
     models.push({
       id,
@@ -113,6 +119,7 @@ export function parseCatalogPayload(payload: unknown): CatalogModel[] {
         positiveInt(item.max_output_tokens ?? item.maxOutputTokens) ?? FALLBACK_MAX_OUTPUT_TOKENS,
       billingRate: nonNegative(item.price_factor ?? item.priceFactor) ?? null,
       isDefault: item.is_default === true || item.isDefault === true,
+      thinkingLevelMap: thinkingLevelMapOf(policyLevels),
     });
   }
 
@@ -120,6 +127,34 @@ export function parseCatalogPayload(payload: unknown): CatalogModel[] {
     throw new QwenError("schema_invalid", "模型目录里没有可用模型（可能全部被 disable）。");
   }
   return models;
+}
+
+/**
+ * pi 档位 → 服务端 effort 词表。
+ *
+ * 网关目录的 thinking_policy.levels 是官方客户端自己用的映射（实测 qwen4-max 的 high→max、
+ * qwen3.8-max-preview 的 high→xhigh）；表里没给的档原样发档位名（flash 无表，行为不变）。
+ * 例外：有表但表里没 minimal 时置 null 隐藏（服务端词表不认这个值，发出去会落到默认档）。
+ *
+ * off 固定映射成 "none"：2026-12-29 实测 flash 发 reasoning_effort=none 思考长度归零；
+ * 而**不发这个字段**会落到服务端默认档（实测比 high 还长），所以 /thinking off 必须显式给值。
+ */
+export function thinkingLevelMapOf(levels: Record<string, unknown>): Record<string, string | null> {
+  const map: Record<string, string | null> = { off: "none" };
+  for (const level of ["minimal", "low", "medium", "high", "xhigh", "max"]) {
+    const entry = isRecord(levels[level]) ? levels[level] : null;
+    const effort = entry === null ? null : asNonEmptyString(entry.effort);
+    if (effort !== null) map[level] = effort;
+  }
+  // 只给 auto（服务端自选）的表，把它的 effort 当作 medium 的落点
+  if (map.medium === undefined) {
+    const auto = isRecord(levels.auto) ? asNonEmptyString(levels.auto.effort) : null;
+    if (auto !== null) map.medium = auto;
+  }
+  // 有表但表里没 minimal：发 "minimal" 不被认，会落到服务端默认档（实测比 high 还长）→ 隐藏。
+  // 完全无表的模型（flash / pro）保留原样透传：实测发 "minimal" 确实比 medium 短。
+  if (map.minimal === undefined && Object.keys(levels).length > 0) map.minimal = null;
+  return map;
 }
 
 /** 网关给这两档起的名字太通用（标准/高级），加站点前缀才认得出是谁家的 */
@@ -153,6 +188,8 @@ export function toProviderModels(models: CatalogModel[]): ProviderModelConfig[] 
       maxTokens: model.maxTokens,
       rank: model.isDefault ? 0 : index + 1,
       label: modelDisplayName(model),
+      // 档位名→服务端 effort（pi-ai 用 model.thinkingLevelMap[level] 发 reasoning_effort）
+      thinkingLevelMap: model.thinkingLevelMap,
       compat: { supportsStore: false, supportsDeveloperMessage: false },
     };
   });

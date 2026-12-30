@@ -90,6 +90,31 @@ docker restart pi-web
 - 401 / 403 / 429 时暂停该会话查账 60 秒，但不丢弃请求 id，恢复后继续。
 - 到 120 秒仍未结算的金额不会写 0，状态栏只显示余额。
 
+## 限流退避（429）
+
+千问办公的 LLM 限流是**账户级 60s 滑动窗口**（实测 `limit: 12`，与桌面端、其它 pi 会话共用同一配额），网关返回：
+
+```text
+429: {"code":"quota_exceeded","details":{"limit":12,"resource":"llm","scope":"user","used":12},
+      "message":"llm requests_per_minute quota exceeded at user scope","retry_after":3}
+```
+
+处理方式：
+
+- 按 body 里的 `retry_after` 退避后重发（pi 自己的两层重试都读不到这个值：provider 层只读 `Retry-After` 响应头，agent 层是固定的 2s/4s/8s 阶梯）。最多 `QWENWORK_RATE_LIMIT_RETRIES` 次，单次等待封顶 `QWENWORK_RATE_LIMIT_MAX_WAIT_MS`。
+- **同账号共用一个限流闸门**：一个会话撞墙后，该账号其它会话的下一次推理请求会一起对齐到放行时刻（带小抖动），避免并发重试互相踩。
+- 只在**尚未吐出任何内容**时重试；已经吐字就只报错，不重复回答。
+- 报错文案只写「限流（rate limit）」，不拄网关的 `quota exceeded` 原话 —— pi 会按错误文本分类，`quota exceeded` 会被当成终局错误而放弃重试（`pi-ai/utils/retry.js` 的 NON_RETRYABLE 表）。真余额不足仍判为「额度不足」。
+
+## 思考档位
+
+插件会把目录里的 `thinking_policy.levels`（官方客户端自己用的映射）填成 `thinkingLevelMap`，所以 pi 的档位会转成服务端认的取值（多数模型：pi `low`→`low`、`medium`→`high`、`high`→`max`）。
+
+- **`/thinking off` 真能关思考**（发 `reasoning_effort: "none"`，实测思考长度归零）。反过来，**什么都不发会落到服务端默认档，实测比 high 还长**，所以别把档位停在“未设置”。
+- 办公/问答场景建议常驻 `low`；`medium` 在服务端等于 `high`，等待会明显变长。
+- 有映射表的模型会**隐藏 `minimal`**（服务端词表不认这个值），可用档为 `off / low / medium / high`；`xhigh` / `max` 不单独出现，已归到 `high`。
+- flash / pro / ling-3.1-flash 目录里没给映射表，除 `off` 外按档位名原样发送（`minimal` 保留，实测有效）。
+
 ## 环境变量
 
 | 变量 | 默认 | 作用 |
@@ -103,6 +128,8 @@ docker restart pi-web
 | `QWENWORK_TIMEOUT_MS` | 30000 | 普通请求 / 目录 / 设备码轮询超时 |
 | `QWENWORK_LOGIN_TIMEOUT_MS` / `QWENWORK_LOGIN_POLL_MS` | 300000 / 2000 | 设备码整体等待 / 轮询间隔 |
 | `QWENWORK_CATALOG_TTL_MS` | 300000 | 模型目录内存缓存时长 |
+| `QWENWORK_RATE_LIMIT_RETRIES` | 3 | 推理被 429 限流后的自动重试次数（0 = 关闭） |
+| `QWENWORK_RATE_LIMIT_MAX_WAIT_MS` | 60000 | 单次限流退避的封顶等待 |
 | `QWENWORK_CACHE_FILE` | `<agent 目录>/qwenwork-catalog.json` | 目录落盘位置 |
 | `QWENWORK_DEBUG` | 关 | `=1` 往 stderr 打脱敏诊断 |
 
@@ -123,11 +150,18 @@ docker restart pi-web
 ## 测试
 
 ```bash
-npm test                     # 29 项自检，假网关，不碰真账号
+npm install                  # 先装 devDep（@earendil-works/pi-ai），自检要用真宿主实现
+npm test                     # 39 项自检，假网关，不碰真账号
 node test/show-names.mts     # 看线上目录展示名与倍率（需已登录）
 # 真网关会话隔离（需已登录）：
 docker exec pi-dev sh -lc 'cd /work/qwenwork-connect && node --experimental-strip-types test/session-isolation.ts'
 ```
+
+为什么自检要用宿主包：其中 5 条测的是**与 pi-ai 的契约**（baseUrl/apiKey/头怎么发、非 2xx 长成什么形态的 error 事件、`thinkingLevelMap` 能不能变成 `reasoning_effort`）。mock 掉 pi-ai 这些断言就变成“我验我自己”，pi 改了选项名/错误格式也不会报警。
+
+只有 `test/selftest.ts` 需要宿主包（它 import 了 `src/stream.ts` 与 `index.ts`）；`login-cli.ts` / `refresh-cli.ts` / `show-names.mts` / `session-isolation.ts` 只用 catalog/auth/maas，**没装 devDep 也能跑**。
+
+它只在 `devDependencies` 里（钉住与本机 pi 同版本），运行时仍用 pi 注入的实例：`pi install git:...` 跑的是 `npm install --omit=dev --legacy-peer-deps`（`pi-coding-agent/dist/core/package-manager.js:1638`），所以**使用者不会多装这 113MB**，`peerDependencies: "*"` 也不会被装。升级 pi 后记得把 devDependency 对齐到同版本再跑自检。
 
 ## 目录结构
 
@@ -143,7 +177,7 @@ src/billing.ts        # 按轮账本详情与状态栏文案
 src/first-run.ts      # 首次使用登录提示
 src/http.ts           # 带超时的请求封装、错误分类、脱敏
 src/pi-ai.ts          # pi-ai 兼容边界与错误事件构造
-test/selftest.ts      # 29 项自检（假网关）
+test/selftest.ts      # 39 项自检（假网关）
 test/mock-gateway.mjs # 假网关
 test/login-cli.ts     # 无 UI 设备码登录
 test/show-names.mts   # 打印真实目录展示名

@@ -129,6 +129,44 @@ export function resolveExpiryMs(sources: unknown[], jwtExpSeconds?: number | nul
   return null;
 }
 
+const RATE_LIMIT_HINT_RE =
+  /\b429\b|rate[ _-]?limit|too many requests|requests_per_(?:minute|second)|throttl|retry_after|限流/i;
+
+export interface RateLimitHint {
+  /** 服务端建议的等待时长；读不到为 null */
+  retryAfterMs: number | null;
+  limit: number | null;
+  used: number | null;
+}
+
+function firstNumber(text: string, pattern: RegExp): number | null {
+  const match = text.match(pattern);
+  const value = match?.[1] === undefined ? NaN : Number.parseFloat(match[1]);
+  return Number.isFinite(value) ? value : null;
+}
+
+/** 秒还是毫秒分不清：滑窗最长 60s，所以 >120 的取值只能是毫秒 */
+function toRetryAfterMs(value: number): number {
+  return value > 120 ? Math.round(value) : Math.round(value * 1000);
+}
+
+/**
+ * 从 429 的响应文本里抠出等待时长与用量。
+ * 千问把 `retry_after` 放在 JSON body（不是 Retry-After 响应头），pi 的重试读不到。
+ * 分隔符写成 `[^0-9]{0,6}`：这段 JSON 常常被包在另一层报错里（引号被转义成 `\"`）。
+ */
+export function parseRateLimit(text: string): RateLimitHint | null {
+  if (!RATE_LIMIT_HINT_RE.test(text)) return null;
+  const after =
+    firstNumber(text, /retry_after[^0-9]{0,6}([\d.]+)/i) ??
+    firstNumber(text, /retry-after[^0-9]{0,6}([\d.]+)/i);
+  return {
+    retryAfterMs: after === null ? null : toRetryAfterMs(after),
+    limit: firstNumber(text, /[^a-z]limit[^0-9]{0,6}(\d+)/i),
+    used: firstNumber(text, /[^a-z]used[^0-9]{0,6}(\d+)/i),
+  };
+}
+
 /** 网关侧客户端标识（缺版本头会被网关拒绝） */
 export function gatewayHeaders(options: { token?: string; json?: boolean } = {}): Record<string, string> {
   const headers: Record<string, string> = {

@@ -1,15 +1,19 @@
 /**
  * 自检：不起 pi、不发真实网络请求，用假 fetch 把三条链路的关键判断跑一遍。
- * 运行：node --experimental-strip-types test/selftest.ts   （容器内 /work/qwenwork-connect）
+ * 运行：npm install && npm test   （node --experimental-strip-types test/selftest.ts）
+ *
+ * 宿主包 `@earendil-works/pi-ai` 在 devDependencies 里钉住（版本跟本机 pi 对齐）：
+ * streamQwenwork 那 5 条跑的是真 pi-ai 实现，验的是“我们改 baseUrl/apiKey/headers 后它真会这么发”，
+ * 换成 mock 就变成自证。运行时不依赖这份副本（pi 会注入自己的模块映射）。
  */
 
 import assert from "node:assert/strict";
 
 import { buildAuthorizeUrl, buildRefreshBody, credentialFromPoll, exchangePat, pollDeviceToken } from "../src/auth.ts";
-import { cachedModels, modelDisplayName, parseCatalogPayload, fetchCatalog, resetCatalogCache, toProviderModels } from "../src/catalog.ts";
+import { cachedModels, modelDisplayName, parseCatalogPayload, fetchCatalog, resetCatalogCache, thinkingLevelMapOf, toProviderModels } from "../src/catalog.ts";
 import { CONFIG, PATHS } from "../src/config.ts";
 import { QwenError } from "../src/http.ts";
-import { acquireT2, beginTurn, clearT2Cache, drainTurnRequestIds, invalidateT2, maasHeaders, normalizeDesktopSessionUuid, normalizeMaasBaseUrl, t2CacheStats, turnTransportContext } from "../src/maas.ts";
+import { acquireQuotaSlot, acquireT2, beginTurn, clearT2Cache, drainTurnRequestIds, invalidateT2, maasHeaders, noteAccountRateLimit, normalizeDesktopSessionUuid, normalizeMaasBaseUrl, t2CacheStats, turnTransportContext } from "../src/maas.ts";
 import { streamQwenwork } from "../src/stream.ts";
 import { friendlyError } from "../src/stream.ts";
 import { fetchBalance, parseBalance } from "../src/balance.ts";
@@ -244,6 +248,47 @@ test("fetchCatalog 用 fetchImpl 且写缓存", async () => {
   assert.equal(hits, 1);
 });
 
+// --- 4.5 思考档映射（thinking_policy）---
+test("thinkingLevelMapOf：无表时只修 off，其它档原样透传", () => {
+  assert.deepEqual(thinkingLevelMapOf({}), { off: "none" });
+});
+
+test("thinkingLevelMapOf：按网关表映射，auto→medium，表外 minimal 隐藏", () => {
+  assert.deepEqual(
+    thinkingLevelMapOf({ auto: { effort: "medium" }, low: { effort: "low" }, high: { effort: "xhigh" } }),
+    { off: "none", low: "low", medium: "medium", high: "xhigh", minimal: null },
+  );
+  // xhigh / max 只在表里给了才存在（pi 靠这个决不展示该档）；表里真给了 minimal 就用它
+  assert.deepEqual(thinkingLevelMapOf({ high: { effort: "max" }, max: { effort: "max" } }), {
+    off: "none",
+    high: "max",
+    max: "max",
+    minimal: null,
+  });
+  assert.deepEqual(thinkingLevelMapOf({ minimal: { effort: "minimal" }, high: { effort: "max" } }), {
+    off: "none",
+    minimal: "minimal",
+    high: "max",
+  });
+});
+
+test("目录解析：thinking_policy 进 thinkingLevelMap 并透到 provider 模型", () => {
+  const models = parseCatalogPayload({
+    catalog: [
+      { key: "flash", is_reasoning: true },
+      {
+        key: "qwen3.8-max-preview",
+        is_reasoning: true,
+        thinking_policy: { default_level: "auto", levels: { auto: { effort: "medium" }, low: { effort: "low" }, high: { effort: "xhigh" } } },
+      },
+    ],
+  });
+  assert.deepEqual(models[0]!.thinkingLevelMap, { off: "none" });
+  assert.deepEqual(models[1]!.thinkingLevelMap, { off: "none", low: "low", high: "xhigh", medium: "medium", minimal: null });
+  const provider = toProviderModels(models);
+  assert.deepEqual(provider[1]!.thinkingLevelMap, models[1]!.thinkingLevelMap);
+});
+
 // --- 5. 端到端委托 ---
 test("streamQwenwork：mint + /v1/chat/completions + T2 头", async () => {
   clearT2Cache();
@@ -297,6 +342,180 @@ test("友好报错分类", () => {
   assert.match(friendlyError("insufficient quota"), /额度不足/);
   assert.match(friendlyError("401 Unauthorized"), /登录态失效/);
   assert.match(friendlyError("something odd"), /请求失败/);
+});
+
+// --- 6b. 429 限流退避（账户级 60s 滑窗）---
+// 网关真实形状（retry_after 在 body 里，不在响应头）；测试里用 0 秒免等待
+const RATE_LIMIT_BODY = {
+  error: {
+    message:
+      '429: {"code":"quota_exceeded","details":{"dimension":"target","limit":12,"resource":"llm","scope":"user","used":12},"message":"llm requests_per_minute quota exceeded at user scope","param":null,"retry_after":0}',
+  },
+};
+
+const chatModel = {
+  id: "qwen-max",
+  name: "Qwen Max",
+  provider: "qwenwork",
+  api: "openai-completions",
+  baseUrl: "unset",
+  reasoning: false,
+  input: ["text"],
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  contextWindow: 128_000,
+  maxTokens: 8192,
+};
+
+const okSse = (content: string): Response =>
+  sseResponse([
+    JSON.stringify({ id: "c1", choices: [{ index: 0, delta: { content } }] }),
+    JSON.stringify({ id: "c1", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }),
+  ]);
+
+const drain = async (
+  stream: Awaited<ReturnType<typeof streamQwenwork>>,
+): Promise<{ text: string; errored: string | null }> => {
+  let text = "";
+  let errored: string | null = null;
+  for await (const event of stream) {
+    if (event.type === "text_delta") text += String((event as { delta?: string }).delta ?? "");
+    if (event.type === "error")
+      errored = String((event as { error?: { errorMessage?: string } }).error?.errorMessage ?? "unknown");
+  }
+  return { text, errored };
+};
+
+test("友好报错：每分钟限流不判为额度不足，且文案不命中 pi 的终局分类", () => {
+  const out = friendlyError(RATE_LIMIT_BODY.error.message, 3);
+  assert.match(out, /限流/);
+  assert.doesNotMatch(out, /额度不足/);
+  assert.match(out, /rate limit/i, "得命中 pi 的可重试词表");
+  assert.doesNotMatch(out, /quota exceeded/i, "抄原话会被 pi 判为终局错误");
+  assert.match(out, /已自动重试 3 次/);
+});
+
+test("streamQwenwork：429 退避后重发，复用同一条 T2", async () => {
+  clearT2Cache();
+  let mint = 0;
+  let chats = 0;
+  const fetchImpl: FetchLike = async (url, init) => {
+    if (url.endsWith("/api/desktop-sessions")) {
+      mint += 1;
+      const body = JSON.parse(String(init?.body)) as { session_id: string };
+      return jsonResponse({
+        access_token: `t2-${mint}`,
+        session_id: body.session_id,
+        base_url: "https://maas.example.com/v1",
+        ttl_ms: 1_800_000,
+        expires_at_ms: Date.now() + 1_800_000,
+      });
+    }
+    if (url.endsWith("/v1/chat/completions")) {
+      chats += 1;
+      if (chats === 1) return jsonResponse(RATE_LIMIT_BODY, 429);
+      return okSse("限流后成功");
+    }
+    throw new Error(`unexpected url: ${url}`);
+  };
+  try {
+    const stream = await streamQwenwork(
+      chatModel,
+      { messages: [{ role: "user", content: "hi" }] },
+      { apiKey: "T1-rate-ok", sessionId: "rate-retry", fetch: fetchImpl },
+    );
+    const { text, errored } = await drain(stream);
+    assert.equal(errored, null, `限流重试不该报错：${errored}`);
+    assert.equal(text, "限流后成功");
+    assert.equal(chats, 2, `应只重发一次，实际 ${chats} 次`);
+    assert.equal(mint, 1, "限流重试不该重开桌面会话");
+  } finally {
+    clearT2Cache();
+  }
+});
+
+test("streamQwenwork：限流重试有上限，最终报错仍能让 pi 再兜一轮", async () => {
+  clearT2Cache();
+  let chats = 0;
+  const fetchImpl: FetchLike = async (url) => {
+    if (url.endsWith("/api/desktop-sessions")) {
+      return jsonResponse({
+        access_token: "t2-1",
+        session_id: normalizeDesktopSessionUuid("rate-exhaust"),
+        base_url: "https://maas.example.com/v1",
+        ttl_ms: 1_800_000,
+        expires_at_ms: Date.now() + 1_800_000,
+      });
+    }
+    if (url.endsWith("/v1/chat/completions")) {
+      chats += 1;
+      return jsonResponse(RATE_LIMIT_BODY, 429);
+    }
+    throw new Error(`unexpected url: ${url}`);
+  };
+  try {
+    const stream = await streamQwenwork(
+      chatModel,
+      { messages: [{ role: "user", content: "hi" }] },
+      { apiKey: "T1-rate-exhaust", sessionId: "rate-exhaust", fetch: fetchImpl },
+    );
+    const { errored } = await drain(stream);
+    assert.ok(errored !== null, "一直限流应该报错");
+    assert.equal(chats, 1 + CONFIG.rateLimitMaxRetries, `重试次数超上限：${chats}`);
+    assert.match(errored, /rate limit/i);
+    assert.doesNotMatch(errored, /quota exceeded/i);
+  } finally {
+    clearT2Cache();
+  }
+});
+
+test("账户级限流闸门：同账号并发请求一起退避，中止能立即放行", async () => {
+  const account = "gate-test-account";
+  assert.equal(await acquireQuotaSlot(account), 0, "未限流时不该等待");
+  noteAccountRateLimit(account, 120);
+  const waited = await acquireQuotaSlot(account);
+  assert.ok(waited >= 100, `应等满约 120ms，实际 ${waited}`);
+  assert.ok(waited <= 1_500, `等待不该远超 retry_after + 抖动（负载高时定时器会拖后），实际 ${waited}`);
+  assert.equal(await acquireQuotaSlot(account), 0, "放行后不该再等");
+
+  const controller = new AbortController();
+  noteAccountRateLimit(account, 5_000);
+  setTimeout(() => controller.abort(), 20);
+  const abortedWait = await acquireQuotaSlot(account, controller.signal);
+  assert.ok(abortedWait < 3_000, `中止应提前放行（闸门还挂着 5s），实际等了 ${abortedWait}ms`);
+});
+
+// --- 6c. 档位映射真的进了请求体 ---
+test("thinkingLevelMap：pi 的 high 按表发成服务端的 xhigh", async () => {
+  clearT2Cache();
+  let sent: Record<string, unknown> | null = null;
+  const fetchImpl: FetchLike = async (url, init) => {
+    if (url.endsWith("/api/desktop-sessions")) {
+      const body = JSON.parse(String(init?.body)) as { session_id: string };
+      return jsonResponse({
+        access_token: "t2-1",
+        session_id: body.session_id,
+        base_url: "https://maas.example.com/v1",
+        ttl_ms: 1_800_000,
+        expires_at_ms: Date.now() + 1_800_000,
+      });
+    }
+    if (url.endsWith("/v1/chat/completions")) {
+      sent = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return okSse("好");
+    }
+    throw new Error(`unexpected url: ${url}`);
+  };
+  try {
+    const stream = await streamQwenwork(
+      { ...chatModel, reasoning: true, thinkingLevelMap: { off: "none", high: "xhigh" } },
+      { messages: [{ role: "user", content: "hi" }] },
+      { apiKey: "T1-map", sessionId: "map-probe", reasoning: "high", fetch: fetchImpl },
+    );
+    for await (const event of stream) void event;
+    assert.equal((sent as { reasoning_effort?: string } | null)?.reasoning_effort, "xhigh");
+  } finally {
+    clearT2Cache();
+  }
 });
 
 // --- 7. /qwenwork 命令面 ---
@@ -771,6 +990,71 @@ test("计费轮询：429 暂停不丢 id，到点重试并更新上轮", async (
   }
 });
 
+test("计费轮询：429 带 retry_after 时按它退避，不等满 60s", async () => {
+  const events: Record<string, (data: unknown, ctx: unknown) => unknown> = {};
+  const timers: Array<{ at: number; fn: () => void }> = [];
+  let clock = 1_000_000;
+  const flush = async (): Promise<void> => {
+    for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  };
+  const advance = async (ms: number): Promise<void> => {
+    const target = clock + ms;
+    for (;;) {
+      await flush();
+      timers.sort((a, b) => a.at - b.at);
+      const next = timers.find((timer) => timer.at <= target);
+      if (next === undefined) break;
+      timers.splice(timers.indexOf(next), 1);
+      clock = Math.max(clock, next.at);
+      next.fn();
+    }
+    clock = target;
+    await flush();
+  };
+  const savedFetch = globalThis.fetch;
+  let billingCalls = 0;
+  const start = clock;
+  try {
+    activate(
+      {
+        registerProvider: () => {},
+        registerCommand: () => {},
+        on: (event: string, fn: (data: unknown, ctx: unknown) => unknown) => {
+          events[event] = fn;
+        },
+      } as never,
+      { setTimer: (fn, ms) => timers.push({ at: clock + ms, fn }), now: () => clock },
+    );
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("account-context")) return jsonResponse({ data: { quota: { remaining: 100, exceeded: false } } });
+      if (url.includes("/user/billings/")) {
+        billingCalls += 1;
+        if (billingCalls === 1) {
+          return jsonResponse({ error: { message: '429: {"resource":"billing","retry_after":10}' } }, 429);
+        }
+        return jsonResponse({ data: { transaction_amount: -1.5 } });
+      }
+      throw new Error(`unexpected url: ${url}`);
+    }) as typeof fetch;
+    const sessionId = "poll-session-retry-after";
+    turnTransportContext(normalizeDesktopSessionUuid(sessionId));
+    const ctx = {
+      model: { provider: "qwenwork" },
+      sessionManager: { getSessionId: () => sessionId },
+      ui: { setStatus: () => {} },
+      modelRegistry: { getApiKeyForProvider: async () => "T1" },
+    };
+    events.agent_settled!(undefined, ctx);
+    // 暂停只到 5s+10s=15s，所以下一个时间点 30s 就能重查；固定 60s 会拖到 60s 之后
+    await advance(40_000);
+    assert.equal(billingCalls, 2, `应按 retry_after=10s 在 30s 那轮重查，实际 ${billingCalls} 次`);
+    assert.ok(clock - start <= 40_000);
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
+});
+
 test("计费轮询：只重查未结算 id，结算齐后停止", async () => {
   const events: Record<string, (data: unknown, ctx: unknown) => unknown> = {};
   const timers: Array<{ at: number; fn: () => void }> = [];
@@ -837,8 +1121,8 @@ test("计费轮询：只重查未结算 id，结算齐后停止", async () => {
     events.agent_settled!(undefined, ctx);
     await advance(5_000);
     assert.equal(status.at(-1)?.includes("上轮 \u001b[33m-1.00"), true, `5s 应先显示已结算部分：${JSON.stringify(status)}`);
-    await advance(25_000);
-    assert.equal(status.at(-1)?.includes("上轮 \u001b[33m-3.00"), true, `30s 应显示合计：${JSON.stringify(status)}`);
+    await advance(40_000); // 30s 那轮带 jitter，留够余量
+    assert.equal(status.at(-1)?.includes("上轮 \u001b[33m-3.00"), true, `30s 轮应显示合计：${JSON.stringify(status)}`);
     const callsAt30 = [...seen.values()].reduce((a, b) => a + b, 0);
     await advance(200_000);
     const callsAfter = [...seen.values()].reduce((a, b) => a + b, 0);
