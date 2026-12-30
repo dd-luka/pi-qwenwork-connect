@@ -15,7 +15,7 @@ const MARKER_FILE = "qwenwork-connect-first-run.json";
 
 export const HINT_TEXT =
   "千问办公还没登录：设置 › 模型 → 千问办公 → 登录（终端里执行 /login qwenwork）。" +
-  "容器里要把授权链接复制到本机浏览器打开；登录成功后「标准」这一档会自动可用，更多档位到设置 › 模型 里勾选。";
+  "容器里要把授权链接复制到本机浏览器打开；登录成功后「标准」这一档会自动可用，更多档位到设置 › 模型 里勾选。登录后执行 /qwenwork config 打开设置页。";
 
 export interface FirstRunDeps {
   notify(ctx: unknown, text: string): void;

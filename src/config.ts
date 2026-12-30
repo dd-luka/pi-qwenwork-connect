@@ -1,8 +1,10 @@
 /**
- * 站点常量与可调口径。所有对外行为差异集中在这里，可由环境变量覆盖
- * （pi-web 里通过 compose 的 environment 传入）。
+ * 站点常量与可调口径。所有对外行为差异集中在这里。
+ * 配置优先级：环境变量 > 配置文件 `<agent 目录>/qwenwork.json` > 默认值。
+ * 环境变量留给容器 compose、联调与测试覆盖用，日常配置写文件即可。
  */
 
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -55,38 +57,101 @@ function env(name: string): string | undefined {
   return value ? value : undefined;
 }
 
-function envInt(name: string, fallback: number): number {
-  const raw = env(name);
+let fileCache: Record<string, unknown> | undefined;
+function fileCfg(): Record<string, unknown> {
+  if (fileCache === undefined) {
+    try {
+      fileCache = JSON.parse(readFileSync(join(agentDir(), "qwenwork.json"), "utf8")) as Record<string, unknown>;
+    } catch {
+      fileCache = {}; // 文件不存在或不是合法 JSON：视为没配
+    }
+  }
+  return fileCache;
+}
+
+const overrides = new Map<string, string>();
+/** 测试/运行时钉住某项（键名 = CONFIG 键，优先级最高）；传 null/undefined = 取消 */
+export function overrideConfig(key: string, value: string | null | undefined): void {
+  if (value === null || value === undefined) overrides.delete(key);
+  else overrides.set(key, value);
+}
+
+/** 先查环境变量，再查配置文件同名键；接受 string/number/boolean */
+function setting(envName: string, key: string): string | undefined {
+  const pinned = overrides.get(key);
+  if (pinned !== undefined) return pinned;
+  const fromEnv = env(envName);
+  if (fromEnv !== undefined) return fromEnv;
+  const v = fileCfg()[key];
+  if (typeof v === "boolean") return v ? "1" : "0";
+  if (typeof v === "number") return String(v);
+  return typeof v === "string" && v.trim() ? v.trim() : undefined;
+}
+
+function num(envName: string, key: string, fallback: number): number {
+  const raw = setting(envName, key);
   if (raw === undefined) return fallback;
   const parsed = Number.parseInt(raw, 10);
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
 }
 
+/** 设置页保存后重读文件配置（settings.ts 调用） */
+export function reloadFileConfig(): void {
+  fileCache = undefined;
+}
+
+/** 惰性求值：环境变量 > 配置文件 > 默认值；改文件后 reloadFileConfig() 即生效 */
 export const CONFIG = {
-  /** 覆盖网关地址（联调 / 走代理时用） */
-  gateway: (env("QWENWORK_GATEWAY") ?? SITE.gateway).replace(/\/+$/, ""),
+  /** 覆盖网关地址（联调 / 走代理时用）。注意：provider 注册时读一次，改了要重启会话进程 */
+  get gateway() {
+    return (setting("QWENWORK_GATEWAY", "gateway") ?? SITE.gateway).replace(/\/+$/, "");
+  },
   /** 无 UI 场景的免浏览器登录：个人访问令牌 */
-  personalAccessToken: env("QWENWORK_PAT"),
+  get personalAccessToken() {
+    return setting("QWENWORK_PAT", "personalAccessToken");
+  },
   /** MaaS base_url 追加路径；若实测网关要求 /v1 再设 */
-  baseSuffix: (env("QWENWORK_BASE_SUFFIX") ?? "").replace(/\/+$/, ""),
+  get baseSuffix() {
+    return (setting("QWENWORK_BASE_SUFFIX", "baseSuffix") ?? "").replace(/\/+$/, "");
+  },
   /** 强制某些模型走某种协议：`id=openai-responses,id2=anthropic-messages` */
-  protocolOverride: env("QWENWORK_PROTOCOL_OVERRIDE"),
+  get protocolOverride() {
+    return setting("QWENWORK_PROTOCOL_OVERRIDE", "protocolOverride");
+  },
   /** x-mm-device-type 头 */
-  deviceType: env("QWENWORK_DEVICE_TYPE") ?? SITE.deviceType,
+  get deviceType() {
+    return setting("QWENWORK_DEVICE_TYPE", "deviceType") ?? SITE.deviceType;
+  },
   /** 会话级 T2 缓存条数上限（pi-web 单进程承载多会话，必须有界） */
-  maxCachedSessions: envInt("QWENWORK_MAX_CACHED_SESSIONS", 64),
-  requestTimeoutMs: envInt("QWENWORK_TIMEOUT_MS", 30_000),
-  loginTimeoutMs: envInt("QWENWORK_LOGIN_TIMEOUT_MS", 300_000),
-  loginPollIntervalMs: envInt("QWENWORK_LOGIN_POLL_MS", 2_000),
+  get maxCachedSessions() {
+    return num("QWENWORK_MAX_CACHED_SESSIONS", "maxCachedSessions", 64);
+  },
+  get requestTimeoutMs() {
+    return num("QWENWORK_TIMEOUT_MS", "requestTimeoutMs", 30_000);
+  },
+  get loginTimeoutMs() {
+    return num("QWENWORK_LOGIN_TIMEOUT_MS", "loginTimeoutMs", 300_000);
+  },
+  get loginPollIntervalMs() {
+    return num("QWENWORK_LOGIN_POLL_MS", "loginPollIntervalMs", 2_000);
+  },
   /** 模型目录缓存时长 */
-  catalogTtlMs: envInt("QWENWORK_CATALOG_TTL_MS", 300_000),
+  get catalogTtlMs() {
+    return num("QWENWORK_CATALOG_TTL_MS", "catalogTtlMs", 300_000);
+  },
   /** 推理被 429 限流后的自动重试次数（千问是按「账号+模型」的 60s 滑动窗口） */
-  rateLimitMaxRetries: envInt("QWENWORK_RATE_LIMIT_RETRIES", 3),
+  get rateLimitMaxRetries() {
+    return num("QWENWORK_RATE_LIMIT_RETRIES", "rateLimitMaxRetries", 3);
+  },
   /** 单次限流退避的最长等待；服务端 retry_after 超过它也照这个值等 */
-  rateLimitMaxWaitMs: envInt("QWENWORK_RATE_LIMIT_MAX_WAIT_MS", 60_000),
+  get rateLimitMaxWaitMs() {
+    return num("QWENWORK_RATE_LIMIT_MAX_WAIT_MS", "rateLimitMaxWaitMs", 60_000);
+  },
   /** 脱敏诊断信息写 stderr（pi-web 容器日志可见） */
-  debug: env("QWENWORK_DEBUG") === "1",
-} as const;
+  get debug() {
+    return setting("QWENWORK_DEBUG", "debug") === "1";
+  },
+};
 
 export function log(...args: unknown[]): void {
   if (CONFIG.debug) console.error("[qwenwork]", ...args);

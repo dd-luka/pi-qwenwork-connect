@@ -11,15 +11,16 @@ import assert from "node:assert/strict";
 
 import { buildAuthorizeUrl, buildRefreshBody, credentialFromPoll, exchangePat, pollDeviceToken } from "../src/auth.ts";
 import { cachedModels, modelDisplayName, parseCatalogPayload, fetchCatalog, resetCatalogCache, thinkingLevelMapOf, toProviderModels } from "../src/catalog.ts";
-import { CONFIG, PATHS } from "../src/config.ts";
+import { CONFIG, PATHS, overrideConfig, reloadFileConfig } from "../src/config.ts";
 import { QwenError, parseRateLimit } from "../src/http.ts";
 import { acquireQuotaSlot, acquireT2, beginTurn, clearT2Cache, drainTurnRequestIds, invalidateT2, maasHeaders, noteAccountRateLimit, normalizeDesktopSessionUuid, normalizeMaasBaseUrl, rateLimitKey, t2CacheStats, turnTransportContext } from "../src/maas.ts";
 import { streamQwenwork } from "../src/stream.ts";
 import { friendlyError } from "../src/stream.ts";
 import { fetchBalance, parseBalance } from "../src/balance.ts";
 import { composeBalanceStatus, fetchTurnCredits } from "../src/billing.ts";
+import { resetDefaults, setPat, setValue, snapshot } from "../src/settings.ts";
 import type { FetchLike } from "../src/types.ts";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -162,10 +163,9 @@ test("acquireT2：同会话复用，换会话另开", async () => {
 });
 
 test("T2 缓存有界：超过 maxCachedSessions 会剪掉最旧的", async () => {
-  const saved = CONFIG.maxCachedSessions;
   const calls = { mint: 0 };
   try {
-    CONFIG.maxCachedSessions = 3;
+    overrideConfig("maxCachedSessions", "3");
     clearT2Cache();
     const fetchImpl = makeGateway(calls);
     for (let i = 0; i < 6; i++) {
@@ -173,7 +173,7 @@ test("T2 缓存有界：超过 maxCachedSessions 会剪掉最旧的", async () =
     }
     assert.equal(t2CacheStats().sessions, 3, `缓存应剪到 3 条，实际 ${t2CacheStats().sessions}`);
   } finally {
-    CONFIG.maxCachedSessions = saved;
+    overrideConfig("maxCachedSessions", null);
     clearT2Cache();
   }
 });
@@ -219,12 +219,11 @@ test("目录解析：过滤 disable、协议统一 openai、倍率拼进名称",
   assert.equal(modelDisplayName({ name: "Qwen3.8-Flash", billingRate: 0.1 }), "Qwen3.8-Flash x 0.10");
   assert.equal(modelDisplayName({ name: "Qwen3.8-Flash", billingRate: null }), "Qwen3.8-Flash");
 
-  const savedOverride = CONFIG.protocolOverride;
   try {
-    CONFIG.protocolOverride = "claude-x=anthropic-messages";
+    overrideConfig("protocolOverride", "claude-x=anthropic-messages");
     assert.equal(parseCatalogPayload(payload)[1]!.api, "anthropic-messages");
   } finally {
-    CONFIG.protocolOverride = savedOverride;
+    overrideConfig("protocolOverride", null);
   }
 });
 
@@ -531,12 +530,11 @@ test("thinkingLevelMap：pi 的 high 按表发成服务端的 xhigh", async () =
 
 // --- 7. /qwenwork 命令面 ---
 test("activate 注册 /qwenwork，五个子命令分支都有回话", async () => {
-  const savedGateway = CONFIG.gateway;
   const savedFetch = globalThis.fetch;
   const spoken: string[] = [];
   let command: { handler: (args: string, ctx: unknown) => Promise<void> } | undefined;
   try {
-    CONFIG.gateway = "https://gateway.test";
+    overrideConfig("gateway", "https://gateway.test");
     clearT2Cache();
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -576,22 +574,20 @@ test("activate 注册 /qwenwork，五个子命令分支都有回话", async () =
     assert.match(spoken[4]!, /已登录/);
   } finally {
     globalThis.fetch = savedFetch;
-    CONFIG.gateway = savedGateway;
+    overrideConfig("gateway", null);
     clearT2Cache();
   }
 });
 
 test("没设 QWENWORK_PAT 时 oauth.login 走设备码（回归：undefined 被塞进 PAT 分支报 trim 崩）", async () => {
-  const savedGateway = CONFIG.gateway;
-  const savedPat = CONFIG.personalAccessToken;
   const savedFetch = globalThis.fetch;
   const authUrls: string[] = [];
   let providerCfg:
     | { oauth: { login: (cb: { onAuth?: (i: { url: string }) => void }) => Promise<{ access: string }> } }
     | undefined;
   try {
-    CONFIG.gateway = "https://gateway.test";
-    delete CONFIG.personalAccessToken; // 模拟容器里没设 QWENWORK_PAT
+    overrideConfig("gateway", "https://gateway.test");
+    overrideConfig("personalAccessToken", ""); // 模拟容器里没设 QWENWORK_PAT
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.includes(PATHS.devicePoll)) {
@@ -614,8 +610,8 @@ test("没设 QWENWORK_PAT 时 oauth.login 走设备码（回归：undefined 被�
     assert.match(authUrls[0]!, /\/device\/selectAccounts\?/);
     assert.equal(credential.access, "T1-web");
   } finally {
-    CONFIG.gateway = savedGateway;
-    CONFIG.personalAccessToken = savedPat;
+    overrideConfig("gateway", null);
+    overrideConfig("personalAccessToken", null);
     globalThis.fetch = savedFetch;
   }
 });
@@ -1221,6 +1217,110 @@ test("计费轮询：旧轮结果不覆盖新轮且停止轮询", async () => {
     assert.equal(calls.get(oldId), 1, `旧轮应停止轮询，实际请求 ${calls.get(oldId)} 次`);
   } finally {
     globalThis.fetch = savedFetch;
+  }
+});
+
+// --- 配置文件 ---
+test("配置文件 <agent目录>/qwenwork.json 生效，环境变量优先", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qwenwork-cfg-"));
+  writeFileSync(join(dir, "qwenwork.json"), JSON.stringify({ gateway: "http://file-gw/", maxCachedSessions: 7, debug: true }));
+  const savedDir = process.env.PI_CODING_AGENT_DIR, savedGw = process.env.QWENWORK_GATEWAY;
+  try {
+    process.env.PI_CODING_AGENT_DIR = dir;
+    const m1 = await import(`../src/config.ts?case=file`);
+    assert.equal(m1.CONFIG.gateway, "http://file-gw"); // 尾斜杠被剔
+    assert.equal(m1.CONFIG.maxCachedSessions, 7);
+    assert.equal(m1.CONFIG.debug, true);
+    assert.equal(m1.CONFIG.personalAccessToken, undefined); // 没配的键走默认，不被文件砸到
+    process.env.QWENWORK_GATEWAY = "http://env-gw";
+    const m2 = await import(`../src/config.ts?case=env`);
+    assert.equal(m2.CONFIG.gateway, "http://env-gw", "环境变量应压过配置文件");
+  } finally {
+    if (savedDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = savedDir;
+    if (savedGw === undefined) delete process.env.QWENWORK_GATEWAY; else process.env.QWENWORK_GATEWAY = savedGw;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("配置文件缺失或非法 JSON 时不炸，全走默认", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qwenwork-cfg-"));
+  writeFileSync(join(dir, "qwenwork.json"), "{not json");
+  const saved = process.env.PI_CODING_AGENT_DIR;
+  try {
+    process.env.PI_CODING_AGENT_DIR = dir;
+    const m = await import(`../src/config.ts?case=bad`);
+    assert.equal(m.CONFIG.gateway, "https://gateway.qwenwork.cn");
+  } finally {
+    if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = saved;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// --- 设置页数据层 ---
+test("设置页：即时保存、校验、重置只清界面键（PAT 与手工键保留）", () => {
+  const dir = mkdtempSync(join(tmpdir(), "qwenwork-settings-"));
+  const saved = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = dir;
+  try {
+    writeFileSync(join(dir, "qwenwork.json"), JSON.stringify({ gateway: "http://my-gw", personalAccessToken: "pat-1" }));
+    assert.equal(setValue("rateLimitMaxRetries", "0"), null);
+    assert.equal(CONFIG.rateLimitMaxRetries, 0, "写文件后应即时生效");
+    let file = JSON.parse(readFileSync(join(dir, "qwenwork.json"), "utf8"));
+    assert.equal(file.gateway, "http://my-gw", "UI 外的键不能被抹掉");
+    assert.ok(setValue("maxCachedSessions", "-5")?.includes("最小"));
+    assert.ok(setValue("debug", "banana") !== null);
+    assert.equal(setValue("debug", true), null);
+    assert.equal(CONFIG.debug, true);
+    setPat(null);
+    setPat("  "); // 空串 = 清除，不写入
+    file = JSON.parse(readFileSync(join(dir, "qwenwork.json"), "utf8"));
+    assert.equal(file.personalAccessToken, undefined);
+    resetDefaults();
+    file = JSON.parse(readFileSync(join(dir, "qwenwork.json"), "utf8"));
+    assert.equal(file.rateLimitMaxRetries, undefined);
+    assert.equal(file.gateway, "http://my-gw", "重置保留手工键");
+    assert.equal(CONFIG.rateLimitMaxRetries, 3, "重置后回到默认");
+    setPat("pat-2");
+    const snap = snapshot("测试回执") as Record<string, unknown>;
+    assert.equal(snap.title, "千问办公 · 设置");
+    assert.equal(snap.notice, "测试回执");
+    const groups = snap.groups as Array<{ rows: Array<Record<string, unknown>> }>;
+    assert.ok(groups.some((g) => g.rows.some((r) => r.key === "debug")));
+    assert.ok(!groups.some((g) => g.rows.some((r) => String(r.key).match(/gateway|baseSuffix|deviceType|protocolOverride|catalogTtlMs/))), "连接/目录组不进设置页");
+    assert.ok(!JSON.stringify(snap).includes("pat-2"), "快照不得带出 PAT 明文");
+  } finally {
+    if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = saved;
+    rmSync(dir, { recursive: true, force: true });
+    reloadFileConfig(); // 别让本用例写过的文件污染后续 CONFIG 断言
+  }
+});
+
+// --- web card 协议 ---
+test("web card：首帧渲染 + update(整 card) 不炸（回归：曾把 next 当裸 props 用，第一帧更新即抛→落 TUI 降级）", async () => {
+  const mkEl = (): Record<string, unknown> => {
+    const el: Record<string, unknown> = {
+      children: [] as unknown[], className: "", textContent: "", value: "", checked: false, disabled: false,
+      append: (...cs: unknown[]) => (el.children as unknown[]).push(...cs),
+      appendChild: (c: unknown) => (el.children as unknown[]).push(c),
+      replaceChildren: () => ((el.children as unknown[]).length = 0),
+      addEventListener: () => {},
+      querySelector: (sel: string) => (el.children as Array<Record<string, unknown>>).find((c) => String(c.className ?? "").split(" ").includes(sel.slice(1))),
+    };
+    return el;
+  };
+  const savedDoc = (globalThis as Record<string, unknown>).document;
+  (globalThis as Record<string, unknown>).document = { createElement: () => mkEl() };
+  try {
+    const mod = await import("../web/config.js");
+    const sent: unknown[] = [];
+    const card = { el: mkEl(), props: snapshot("首帧"), send: (m: unknown) => (sent.push(m), true), done: () => true, cancel: () => true };
+    const inst = mod.default(card);
+    assert.ok((card.el.children as unknown[]).length > 0, "首帧应渲染出内容");
+    inst.update({ ...card, props: snapshot("第二帧") }); // 旧实现在这里 throw
+    inst.update({ ...card, props: snapshot("第三帧") });
+    inst.dispose();
+  } finally {
+    if (savedDoc === undefined) delete (globalThis as Record<string, unknown>).document; else (globalThis as Record<string, unknown>).document = savedDoc;
   }
 });
 

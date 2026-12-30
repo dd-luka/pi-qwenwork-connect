@@ -7,6 +7,8 @@
 
 import { cachedModels, fetchCatalog, resetCatalogCache, toProviderModels } from "./src/catalog.ts";
 import { CONFIG, PROVIDER_ID, log } from "./src/config.ts";
+import { resetDefaults, setPat, setValue, snapshot, settingsFilePath } from "./src/settings.ts";
+import { SettingsPanel } from "./src/settings-tui.ts";
 import { QwenError, parseRateLimit, redact } from "./src/http.ts";
 import { acquireT2, beginTurn, clearT2Cache, drainTurnRequestIds, normalizeDesktopSessionUuid, t2CacheStats } from "./src/maas.ts";
 import { exchangePat, loginWithDeviceCode, refreshT1 } from "./src/auth.ts";
@@ -56,6 +58,96 @@ export interface ActivateDeps {
   now?(): number;
 }
 
+/**
+ * 设置页：pi-web 里是右侧面板 tab（ADR 0008 命令卡，claim 只在 custom 工厂同步段发），
+ * pi CLI / 卡片加载失败时落到同款 TUI 表单。即时保存：每项校验过就写 qwenwork.json 并生效。
+ */
+async function openSettings(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
+  const ui = ctx.ui as
+    | {
+        custom?(factory: (tui: { requestRender(): void }, theme: never, kb: never, done: (value?: unknown) => void) => unknown): Promise<unknown>;
+        input?(title: string, placeholder?: string): Promise<string | undefined>;
+      }
+    | undefined;
+  if (typeof ui?.custom !== "function") {
+    return say(ctx, `当前界面不支持设置页，请直接编辑 ${settingsFilePath()}（保存即生效）。`);
+  }
+  let notice: string | undefined;
+  let requestRender: (() => void) | null = null;
+  /** 卡片动作里的网络活是异步的：完成后更新 notice 再推一次 props */
+  const runAction = (id: string): void => {
+    const settle = (text: string): void => {
+      notice = text;
+      requestRender?.();
+    };
+    if (id === "clearT2") {
+      clearT2Cache();
+      return settle("已清除 T2 缓存");
+    }
+    if (id === "reset") {
+      resetDefaults();
+      return settle("已恢复默认（保留 PAT 与文件里的其它键）");
+    }
+    if (id === "refresh") {
+      notice = "刷新中…";
+      requestRender?.();
+      void readT1(ctx)
+        .then(async (token) => {
+          resetCatalogCache();
+          clearT2Cache();
+          const snapshotOfModels = await fetchCatalog({ token, force: true });
+          settle(`已刷新模型目录：${snapshotOfModels.models.length} 个`);
+        })
+        .catch((error: unknown) => settle(describeError(error)));
+      return;
+    }
+    settle(`未知动作 ${id}`);
+  };
+  const handle = (message: { type?: string; key?: string; value?: unknown; action?: string }): void => {
+    if (message.type === "set" && message.key !== undefined) {
+      notice = setValue(message.key, message.value) ?? `已保存 ${message.key}`;
+    } else if (message.type === "pat") {
+      setPat(typeof message.value === "string" ? message.value : null);
+      notice = typeof message.value === "string" && message.value.trim() !== "" ? "已保存 PAT" : "已清除 PAT";
+    } else if (message.type === "action" && message.action !== undefined) {
+      return runAction(message.action);
+    } else notice = "未知的卡片消息";
+    requestRender?.();
+  };
+  for (;;) {
+    const outcome = await ui.custom((tui, theme, _kb, done) => {
+      requestRender = () => tui.requestRender();
+      const events = pi.events as { emit?(channel: string, payload: unknown): void } | undefined;
+      events?.emit?.("pi-web/v1/claim-ui", {
+        entry: "./web/config.js",
+        placement: "panel",
+        props: () => snapshot(notice),
+        onMessage: (message: Parameters<typeof handle>[0]) => handle(message),
+      });
+      return new SettingsPanel({
+        theme: theme as never,
+        onSet: (key, raw) => {
+          const error = setValue(key, raw);
+          notice = error ?? `已保存 ${key}`;
+          return error;
+        },
+        onAction: runAction,
+        onPat: () => done({ action: "pat" }),
+        onClose: () => done(),
+        requestRender: () => tui.requestRender(),
+      });
+    });
+    requestRender = null;
+    const action = (outcome as { action?: string } | undefined)?.action;
+    if (action !== "pat") return;
+    const value = await ui.input?.("粘贴 QwenWork PAT（留空 = 清除）", "pat-…");
+    if (value !== undefined) {
+      setPat(value);
+      notice = value.trim() === "" ? "已清除 PAT" : "已保存 PAT";
+    }
+  }
+}
+
 export default function activate(pi: ExtensionAPI, deps: ActivateDeps = {}): void {
   const now = deps.now ?? Date.now;
   const setTimer =
@@ -75,11 +167,14 @@ export default function activate(pi: ExtensionAPI, deps: ActivateDeps = {}): voi
     oauth: {
       name: "千问办公（qwenwork.cn）",
       async login(callbacks) {
+        let credential;
         if (CONFIG.personalAccessToken) {
           callbacks.onProgress?.("用 QWENWORK_PAT 换取访问令牌…");
-          return await exchangePat({ personalToken: CONFIG.personalAccessToken, signal: callbacks.signal });
+          credential = await exchangePat({ personalToken: CONFIG.personalAccessToken, signal: callbacks.signal });
+        } else {
+          credential = await loginWithDeviceCode(callbacks);
         }
-        const credential = await loginWithDeviceCode(callbacks);
+        callbacks.onProgress?.("已登录。设置：/qwenwork config（网页里在右侧面板打开）");
         await fetchCatalog({ token: credential.access, force: true, signal: callbacks.signal }).catch((error: unknown) =>
           log("目录预热失败，稍后 /qwenwork refresh", describeError(error)),
         );
@@ -123,9 +218,10 @@ export default function activate(pi: ExtensionAPI, deps: ActivateDeps = {}): voi
   });
 
   pi.registerCommand("qwenwork", {
-    description: "千问办公：status | refresh | doctor | logout",
+    description: "千问办公：status | refresh | doctor | logout | config",
     handler: async (args, ctx) => {
       const sub = (args.trim().split(/\s+/)[0] ?? "status").toLowerCase();
+      if (sub === "config") return openSettings(pi, ctx); // 设置页不要登录态，放 readT1 之前
       try {
         const t1 = await readT1(ctx);
         if (sub === "refresh") {

@@ -1,7 +1,7 @@
 {
   "name": "pi-qwenwork-connect",
-  "version": "0.2.2",
-  "description": "pi 扩展：把千问办公（QwenWork 国内站）桌面会话 + MaaS 网关接入 pi / pi-web 作为模型来源",
+  "version": "0.3.0",
+  "description": "pi 扩展：千问办公（QwenWork 国内站）接入 pi / pi-web 作模型来源；设置入口 /qwenwork config",
   "keywords": [
     "pi-package",
     "pi-web",
@@ -24,6 +24,7 @@
   "files": [
     "index.ts",
     "src",
+    "web",
     "README.md",
     "LICENSE"
   ],
