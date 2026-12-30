@@ -326,13 +326,20 @@ export function drainTurnRequestIds(sessionUuid: string): string[] {
 }
 
 /**
- * 账户级限流闸门。千问的 LLM 限流按账号计（60s 滑窗）而不按会话：pi-web 单进程多会话
- * 与桌面端共用同一账号，撞墙后各自重试会互相踩，所以同账号的推理请求共用一个「下次可发时刻」。
- * 按 T1 的 credentialId 分键，换账号自然重置（会话级缓存必须分键，这里本来就该共享）。
+ * 限流闸门。实测（2026-12-30）429 的 body 是
+ * `{"dimension":"target","scope":"user","resource":"llm","target":"flash","limit":12}`
+ * —— 限额按「账号 + 模型」分键（12 次/分钟/模型，60s 滑窗），所以闸门也用这个粒度，
+ * 不让一个模型的退避拖住其他模型。pi-web 单进程多会话与桌面端共用同一账号+模型时
+ * 必须共用一个闸门，否则并发重试会互相踩。按 T1 credentialId 分键，换账号自然重置。
  */
 const quotaGates = new Map<string, number>();
 
-/** 记录一次限流：该账号在 retryAfterMs 内不再发推理请求（带小抖动，避免同一毫秒一起放行） */
+/** 限流闸门的分键：同账号 + 同模型（网关就是按这个维度限额的） */
+export function rateLimitKey(t1: string, modelId: string): string {
+  return `${credentialIdOf(t1)}:${modelId}`;
+}
+
+/** 记录一次限流：该账号+模型在 retryAfterMs 内不再发推理请求（带小抖动，避免同一毫秒一起放行） */
 export function noteAccountRateLimit(accountKey: string, retryAfterMs: number): void {
   const base = Math.max(Date.now(), quotaGates.get(accountKey) ?? 0);
   quotaGates.set(accountKey, base + Math.max(0, retryAfterMs) + Math.floor(Math.random() * 150));
@@ -343,7 +350,7 @@ export function noteAccountRateLimit(accountKey: string, retryAfterMs: number): 
   }
 }
 
-/** 等到该账号的闸门放行（上限 rateLimitMaxWaitMs；signal 中止则提前放行），返回实际等待毫秒 */
+/** 等到该账号+模型的闸门放行（上限 rateLimitMaxWaitMs；signal 中止则提前放行），返回实际等待毫秒 */
 export async function acquireQuotaSlot(accountKey: string, signal?: AbortSignal): Promise<number> {
   const until = quotaGates.get(accountKey) ?? 0;
   const waitMs = Math.min(Math.max(0, until - Date.now()), CONFIG.rateLimitMaxWaitMs);

@@ -4,7 +4,7 @@
  * 不自己写 SSE 解析：改掉 baseUrl（补协议路径前缀）、apiKey（换 T2）、headers（x-session-id 与 x-mm-*）
  * 三件事后，交给 pi-ai 内置的协议实现。
  *
- * 429 限流（账户级 60s 滑窗）在尚未吐字时按 body 里的 retry_after 退避重试；
+ * 429 限流（账号+模型的 60s 滑窗）在尚未吐字时按 body 里的 retry_after 退避重试；
  * pi 自己的两层重试都读不到这个值（只读 Retry-After 响应头），所以这一层必须自己写。
  */
 
@@ -14,10 +14,10 @@ import { parseRateLimit, redact } from "./http.ts";
 import {
   acquireQuotaSlot,
   acquireT2,
-  credentialIdOf,
   invalidateT2,
   maasHeaders,
   noteAccountRateLimit,
+  rateLimitKey,
   turnTransportContext,
 } from "./maas.ts";
 import { createAssistantMessageEventStream, errorStream, pushErrorEvent, streamFor, supportsApi } from "./pi-ai.ts";
@@ -44,7 +44,7 @@ export function friendlyError(raw: string, retried = 0): string {
   const limited = parseRateLimit(raw);
   if (limited !== null) {
     const window =
-      limited.limit === null ? "" : `，账户级 ${limited.used ?? "?"}/${limited.limit} 次每分钟`;
+      limited.limit === null ? "" : `，${limited.used ?? "?"}/${limited.limit} 次每分钟（按模型计）`;
     const wait = limited.retryAfterMs === null ? "" : `，约 ${Math.round(limited.retryAfterMs / 1000)}s 后放行`;
     return `千问办公限流（rate limit${window}${wait}）：${retried > 0 ? `已自动重试 ${retried} 次仍被限流，请稍后再发。` : "请稍后重试。"}`;
   }
@@ -109,7 +109,8 @@ export async function streamQwenwork(
     );
 
   const outer = createAssistantMessageEventStream();
-  const account = credentialIdOf(t1);
+  // 限流限额按「账号 + 模型」计（实测 429 body 的 dimension:target），闸门也用这个键
+  const account = rateLimitKey(t1, model.id);
   const pump = async (): Promise<void> => {
     let emittedContent = false;
     let rateLimitTries = 0;

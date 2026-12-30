@@ -80,7 +80,7 @@ export const CONFIG = {
   loginPollIntervalMs: envInt("QWENWORK_LOGIN_POLL_MS", 2_000),
   /** 模型目录缓存时长 */
   catalogTtlMs: envInt("QWENWORK_CATALOG_TTL_MS", 300_000),
-  /** 推理被 429 限流后的自动重试次数（千问是账户级 60s 滑动窗口） */
+  /** 推理被 429 限流后的自动重试次数（千问是按「账号+模型」的 60s 滑动窗口） */
   rateLimitMaxRetries: envInt("QWENWORK_RATE_LIMIT_RETRIES", 3),
   /** 单次限流退避的最长等待；服务端 retry_after 超过它也照这个值等 */
   rateLimitMaxWaitMs: envInt("QWENWORK_RATE_LIMIT_MAX_WAIT_MS", 60_000),

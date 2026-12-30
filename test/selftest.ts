@@ -12,8 +12,8 @@ import assert from "node:assert/strict";
 import { buildAuthorizeUrl, buildRefreshBody, credentialFromPoll, exchangePat, pollDeviceToken } from "../src/auth.ts";
 import { cachedModels, modelDisplayName, parseCatalogPayload, fetchCatalog, resetCatalogCache, thinkingLevelMapOf, toProviderModels } from "../src/catalog.ts";
 import { CONFIG, PATHS } from "../src/config.ts";
-import { QwenError } from "../src/http.ts";
-import { acquireQuotaSlot, acquireT2, beginTurn, clearT2Cache, drainTurnRequestIds, invalidateT2, maasHeaders, noteAccountRateLimit, normalizeDesktopSessionUuid, normalizeMaasBaseUrl, t2CacheStats, turnTransportContext } from "../src/maas.ts";
+import { QwenError, parseRateLimit } from "../src/http.ts";
+import { acquireQuotaSlot, acquireT2, beginTurn, clearT2Cache, drainTurnRequestIds, invalidateT2, maasHeaders, noteAccountRateLimit, normalizeDesktopSessionUuid, normalizeMaasBaseUrl, rateLimitKey, t2CacheStats, turnTransportContext } from "../src/maas.ts";
 import { streamQwenwork } from "../src/stream.ts";
 import { friendlyError } from "../src/stream.ts";
 import { fetchBalance, parseBalance } from "../src/balance.ts";
@@ -344,7 +344,7 @@ test("友好报错分类", () => {
   assert.match(friendlyError("something odd"), /请求失败/);
 });
 
-// --- 6b. 429 限流退避（账户级 60s 滑窗）---
+// --- 6b. 429 限流退避（账号+模型 60s 滑窗）---
 // 网关真实形状（retry_after 在 body 里，不在响应头）；测试里用 0 秒免等待
 const RATE_LIMIT_BODY = {
   error: {
@@ -468,20 +468,31 @@ test("streamQwenwork：限流重试有上限，最终报错仍能让 pi 再兜�
   }
 });
 
-test("账户级限流闸门：同账号并发请求一起退避，中止能立即放行", async () => {
-  const account = "gate-test-account";
+test("限流闸门（账号+模型）：同键并发一起退避，不同模型不受牵连，中止能立即放行", async () => {
+  const account = rateLimitKey("T1-gate", "flash");
+  const otherModel = rateLimitKey("T1-gate", "pro");
   assert.equal(await acquireQuotaSlot(account), 0, "未限流时不该等待");
   noteAccountRateLimit(account, 120);
   const waited = await acquireQuotaSlot(account);
   assert.ok(waited >= 100, `应等满约 120ms，实际 ${waited}`);
   assert.ok(waited <= 1_500, `等待不该远超 retry_after + 抖动（负载高时定时器会拖后），实际 ${waited}`);
   assert.equal(await acquireQuotaSlot(account), 0, "放行后不该再等");
+  assert.equal(await acquireQuotaSlot(otherModel), 0, "限额按模型分键，另一个模型不该被拖住");
 
   const controller = new AbortController();
   noteAccountRateLimit(account, 5_000);
   setTimeout(() => controller.abort(), 20);
   const abortedWait = await acquireQuotaSlot(account, controller.signal);
   assert.ok(abortedWait < 3_000, `中止应提前放行（闸门还挂着 5s），实际等了 ${abortedWait}ms`);
+});
+
+test("限流识别：实测网关 body 的形状（type:rate_limit_error，retry_after 单位是秒）", () => {
+  // 2026-12-30 真网关原文（去掉尾部无关字段）
+  const raw =
+    '429 {"error":{"code":"quota_exceeded","details":{"dimension":"target","limit":12,"resource":"llm","scope":"user","target":"flash","used":12},"message":"llm requests_per_minute quota exceeded at user scope","retry_after":3,"type":"rate_limit_error"}}';
+  assert.deepEqual(parseRateLimit(raw), { retryAfterMs: 3_000, limit: 12, used: 12 });
+  // 只有 type 没有状态码也要认出来
+  assert.notEqual(parseRateLimit('{"error":{"type":"rate_limit_error"}}'), null);
 });
 
 // --- 6c. 档位映射真的进了请求体 ---

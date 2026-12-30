@@ -130,7 +130,7 @@ export function resolveExpiryMs(sources: unknown[], jwtExpSeconds?: number | nul
 }
 
 const RATE_LIMIT_HINT_RE =
-  /\b429\b|rate[ _-]?limit|too many requests|requests_per_(?:minute|second)|throttl|retry_after|限流/i;
+  /\b429\b|rate[ _-]?limit|too many requests|requests_per_(?:minute|second)|throttl|retry_after|rate_limit_error|限流/i;
 
 export interface RateLimitHint {
   /** 服务端建议的等待时长；读不到为 null */
@@ -153,6 +153,7 @@ function toRetryAfterMs(value: number): number {
 /**
  * 从 429 的响应文本里抠出等待时长与用量。
  * 千问把 `retry_after` 放在 JSON body（不是 Retry-After 响应头），pi 的重试读不到。
+ * 实测（2026-12-30）：`retry_after` 单位是秒（值 3 → 等 3s 后放行，等 0.6s 仍拒）；
  * 分隔符写成 `[^0-9]{0,6}`：这段 JSON 常常被包在另一层报错里（引号被转义成 `\"`）。
  */
 export function parseRateLimit(text: string): RateLimitHint | null {

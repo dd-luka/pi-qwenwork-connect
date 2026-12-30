@@ -92,19 +92,26 @@ docker restart pi-web
 
 ## 限流退避（429）
 
-千问办公的 LLM 限流是**账户级 60s 滑动窗口**（实测 `limit: 12`，与桌面端、其它 pi 会话共用同一配额），网关返回：
+千问办公的 LLM 限流是**按「账号 + 模型」的 60s 滑动窗口**，每模型 12 次/分钟（同一账号下其它会话、桌面端共用该模型的配额，但**不同模型各自计额**）。网关返回（2026-12-30 实测原文）：
 
 ```text
-429: {"code":"quota_exceeded","details":{"limit":12,"resource":"llm","scope":"user","used":12},
-      "message":"llm requests_per_minute quota exceeded at user scope","retry_after":3}
+429 {"error":{"code":"quota_exceeded","details":{"dimension":"target","limit":12,"resource":"llm",
+  "scope":"user","target":"flash","used":12},
+  "message":"llm requests_per_minute quota exceeded at user scope",
+  "retry_after":3,"type":"rate_limit_error"}}
 ```
+
+实测结论：
+
+- **被 429 拒掉的请求不计入滑窗**：连发打满后 `used` 停在 12 不再上涨 → 重试不会把窗口顶得更死。
+- **`retry_after` 单位是秒**：值 3 → 等 3s 后放行；只等 0.6s 仍被拒。
 
 处理方式：
 
 - 按 body 里的 `retry_after` 退避后重发（pi 自己的两层重试都读不到这个值：provider 层只读 `Retry-After` 响应头，agent 层是固定的 2s/4s/8s 阶梯）。最多 `QWENWORK_RATE_LIMIT_RETRIES` 次，单次等待封顶 `QWENWORK_RATE_LIMIT_MAX_WAIT_MS`。
-- **同账号共用一个限流闸门**：一个会话撞墙后，该账号其它会话的下一次推理请求会一起对齐到放行时刻（带小抖动），避免并发重试互相踩。
+- **同账号同模型的请求共用一个限流闸门**（键 = T1 credentialId + 模型 id）：撞墙后同模型的下一次推理请求会一起对齐到放行时刻（带小抖动），避免并发重试互相踩；**换模型不受牵连**。
 - 只在**尚未吐出任何内容**时重试；已经吐字就只报错，不重复回答。
-- 报错文案只写「限流（rate limit）」，不拄网关的 `quota exceeded` 原话 —— pi 会按错误文本分类，`quota exceeded` 会被当成终局错误而放弃重试（`pi-ai/utils/retry.js` 的 NON_RETRYABLE 表）。真余额不足仍判为「额度不足」。
+- 报错文案只写「限流（rate limit）」，不抄网关的 `quota exceeded` 原话 —— pi 会按错误文本分类，`quota exceeded` 会被当成终局错误而放弃重试（`pi-ai/utils/retry.js` 的 NON_RETRYABLE 表）。真余额不足仍判为「额度不足」。
 
 ## 思考档位
 
