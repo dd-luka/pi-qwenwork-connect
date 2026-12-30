@@ -1,6 +1,6 @@
 {
   "name": "pi-qwenwork-connect",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "pi 扩展：千问办公（QwenWork 国内站）接入 pi / pi-web 作模型来源；设置入口 /qwenwork config",
   "keywords": [
     "pi-package",

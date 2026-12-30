@@ -4,7 +4,7 @@
  * 环境变量留给容器 compose、联调与测试覆盖用，日常配置写文件即可。
  */
 
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -57,16 +57,26 @@ function env(name: string): string | undefined {
   return value ? value : undefined;
 }
 
-let fileCache: Record<string, unknown> | undefined;
+let fileCache: { mtimeMs: number | null; data: Record<string, unknown> } | undefined;
 function fileCfg(): Record<string, unknown> {
-  if (fileCache === undefined) {
+  const path = join(agentDir(), "qwenwork.json");
+  let mtimeMs: number | null = null;
+  try {
+    mtimeMs = statSync(path).mtimeMs;
+  } catch {
+    mtimeMs = null; // 文件不存在
+  }
+  if (fileCache !== undefined && fileCache.mtimeMs === mtimeMs) return fileCache.data;
+  let data: Record<string, unknown> = {};
+  if (mtimeMs !== null) {
     try {
-      fileCache = JSON.parse(readFileSync(join(agentDir(), "qwenwork.json"), "utf8")) as Record<string, unknown>;
+      data = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
     } catch {
-      fileCache = {}; // 文件不存在或不是合法 JSON：视为没配
+      data = {}; // 不是合法 JSON：视为没配
     }
   }
-  return fileCache;
+  fileCache = { mtimeMs, data };
+  return data;
 }
 
 const overrides = new Map<string, string>();

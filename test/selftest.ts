@@ -20,11 +20,11 @@ import { normalizeTitle, syncSessionTitle } from "../src/titlesync.ts";
 import { runWebSearch, webSearchResultText } from "../src/search.ts";
 import { resetDefaults, setValue, snapshot } from "../src/settings.ts";
 import type { FetchLike } from "../src/types.ts";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import activate, { sessionTitleOf } from "../index.ts";
+import activate, { hasQwenInference, sessionTitleOf } from "../index.ts";
 
 // 自检绝不写进真机的目录缓存（catalog.ts 每次现读这个变量）
 process.env.QWENWORK_CACHE_FILE = join(tmpdir(), `qwenwork-selftest-${process.pid}.json`);
@@ -1390,6 +1390,25 @@ test("配置文件缺失或非法 JSON 时不炸，全走默认", async () => {
   }
 });
 
+test("配置文件：外部改写按 mtime 自动生效，不用重启或过设置页", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qwenwork-cfg-"));
+  const path = join(dir, "qwenwork.json");
+  writeFileSync(path, JSON.stringify({ titleSync: false }));
+  const saved = process.env.PI_CODING_AGENT_DIR;
+  try {
+    process.env.PI_CODING_AGENT_DIR = dir;
+    const m = await import(`../src/config.ts?case=mtime`);
+    assert.equal(m.CONFIG.titleSync, false);
+    writeFileSync(path, JSON.stringify({ titleSync: true }));
+    const t = new Date(Date.now() + 5000);
+    utimesSync(path, t, t);
+    assert.equal(m.CONFIG.titleSync, true, "外部改写应自动生效");
+  } finally {
+    if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = saved;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // --- 设置页数据层 ---
 test("设置页：即时保存、校验、重置只清界面键（PAT 与手工键保留）", () => {
   const dir = mkdtempSync(join(tmpdir(), "qwenwork-settings-"));
@@ -1517,6 +1536,53 @@ test("标题同步：未 /name 时回落首条用户消息（界面显示的同�
   assert.equal(sessionTitleOf(sm), "你是谁，什么时候发布的");
   assert.equal(sessionTitleOf({ getSessionName: () => "显式名", getEntries: () => [blocks] } as never), "显式名");
   assert.equal(sessionTitleOf({ getSessionName: () => undefined, getEntries: () => [] } as never), undefined);
+});
+
+test("标题同步：隐私闸门认会话历史里的 qwenwork 推理记录（不依赖进程内 T2）", () => {
+  const qwen = { type: "message", message: { role: "assistant", provider: "qwenwork" } };
+  const other = { type: "message", message: { role: "assistant", provider: "deepseek" } };
+  assert.equal(hasQwenInference({ getEntries: () => [other] }), false);
+  assert.equal(hasQwenInference({ getEntries: () => [other, qwen] }), true);
+  assert.equal(hasQwenInference({}), false);
+});
+
+test("标题同步：session_start 打开老会话也补报（不依赖进程内 T2）", async () => {
+  const events: Array<[string, (d: unknown, c: unknown) => void]> = [];
+  activate({
+    registerProvider: () => {},
+    registerCommand: () => {},
+    on: (event: string, fn: (d: unknown, c: unknown) => void) => void events.push([event, fn]),
+  } as never);
+  const savedFetch = globalThis.fetch;
+  const posts: Array<{ url: string; body: Record<string, unknown> }> = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.includes("/api/desktop-sessions/report")) {
+      posts.push({ url, body: JSON.parse(String(init?.body)) as Record<string, unknown> });
+      return jsonResponse({ result: "created" });
+    }
+    return jsonResponse({});
+  }) as typeof fetch;
+  overrideConfig("titleSync", "1");
+  try {
+    const entries = [
+      { type: "message", message: { role: "assistant", provider: "qwenwork" } },
+      { type: "message", message: { role: "user", content: [{ type: "text", text: "老会话标题" }] } },
+    ];
+    const ctx = {
+      model: { provider: "qwenwork" },
+      ui: {},
+      sessionManager: { getSessionId: () => "s-backfill", getEntries: () => entries, getSessionName: () => undefined },
+      modelRegistry: { getApiKeyForProvider: async () => "T1" },
+    };
+    for (const [event, fn] of events) if (event === "session_start") fn(undefined, ctx);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(posts.length, 1, "打开老会话应自动补报一次");
+    assert.equal(posts[0]!.body.session_name, "老会话标题");
+  } finally {
+    globalThis.fetch = savedFetch;
+    overrideConfig("titleSync", null);
+  }
 });
 
 test("标题同步开关：关闭时不取密钥不发请求", async () => {

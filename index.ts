@@ -9,7 +9,7 @@ import { cachedModels, fetchCatalog, resetCatalogCache, toProviderModels } from 
 import { CONFIG, PROVIDER_ID, log } from "./src/config.ts";
 import { FIELDS, resetDefaults, SettingsPanel, setValue, snapshot, settingsFilePath } from "./src/settings.ts";
 import { QwenError, parseRateLimit, redact } from "./src/http.ts";
-import { acquireT2, beginTurn, clearT2Cache, drainTurnRequestIds, hasT2, normalizeDesktopSessionUuid, t2CacheStats } from "./src/maas.ts";
+import { acquireT2, beginTurn, clearT2Cache, drainTurnRequestIds, normalizeDesktopSessionUuid, t2CacheStats } from "./src/maas.ts";
 import { exchangePat, loginWithDeviceCode, refreshT1 } from "./src/auth.ts";
 import { hintFirstRun } from "./src/first-run.ts";
 import { fetchBalance, TURN_POLL_OFFSETS_MS, composeBalanceStatus, fetchTurnCredits } from "./src/billing.ts";
@@ -38,6 +38,15 @@ export function sessionTitleOf(sm: unknown): string | undefined {
     if (text.trim() !== "") return text.trim();
   }
   return undefined;
+}
+
+/** 隐私闸门：会话历史里确实有千问推理记录才上报（不依赖进程内 T2 缓存，重启/老会话也能补报） */
+export function hasQwenInference(sm: unknown): boolean {
+  const entries = (sm as { getEntries?(): unknown[] } | undefined)?.getEntries?.() ?? [];
+  return entries.some((raw) => {
+    const entry = raw as { type?: string; message?: { role?: string; provider?: string } };
+    return entry?.type === "message" && entry.message?.role === "assistant" && entry.message?.provider === PROVIDER_ID;
+  });
 }
 
 async function readT1(ctx: { modelRegistry?: unknown }): Promise<string> {
@@ -454,11 +463,11 @@ export default function activate(pi: ExtensionAPI, deps: ActivateDeps = {}): voi
       })
       .catch((error) => log("billing", describeError(error)));
   };
-  // 标题同步（默认关）：只传跑过推理的会话；改名事件 + 轮次结束补报，同名去重在 titlesync 里
+  // 标题同步（默认关）：只传跑过推理的会话；开会话 / 改名 / 轮次结束都补报，同名去重在 titlesync 里
   const syncTitle = (ctx: ExtensionContext): void => {
     if (!CONFIG.titleSync) return;
+    if (!hasQwenInference(ctx.sessionManager)) return;
     const sid = sessionIdOf(ctx);
-    if (!hasT2(sid)) return;
     const name = sessionTitleOf(ctx.sessionManager);
     if (name === undefined || name === "") return;
     readT1(ctx)
@@ -468,6 +477,7 @@ export default function activate(pi: ExtensionAPI, deps: ActivateDeps = {}): voi
   pi.on?.("session_start", (_data: unknown, ctx: ExtensionContext) => {
     refreshBalance(ctx);
     syncWebSearchTool(pi, ctx);
+    syncTitle(ctx); // 打开老会话时补报历史标题
   });
   pi.on?.("before_agent_start", (_data: unknown, ctx: ExtensionContext) => {
     if ((ctx.model as { provider?: string } | undefined)?.provider !== PROVIDER_ID) return;
