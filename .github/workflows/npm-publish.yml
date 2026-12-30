@@ -1,0 +1,47 @@
+name: Publish to npm
+
+# 触发:发布 GitHub Release(打 tag → Draft/Publish)时自动 npm publish。
+# 认证:npm 的 Trusted Publishing(OIDC),仓库里**不存 NPM_TOKEN**。
+# 需 trusted publisher 勾选 “publish directly”（否则只会 stage，不自动公开）。
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+  id-token: write # npm stage publish --provenance 需要 OIDC 令牌
+
+concurrency:
+  group: npm-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22 # 包 engines 要求 >=22.6;与 pi 运行环境对齐
+          registry-url: https://registry.npmjs.org
+
+      # Trusted Publishing 需 npm >=11.5.1;node 22 自带的 npm 10 只能签 provenance 不能OIDC 认证
+      - name: Upgrade npm
+        run: npm install -g npm@11
+
+      # 防呆:Release tag 必须与 package.json 的 version 一致(去掉前缀 v)
+      - name: Check tag matches version
+        run: |
+          pkg="$(node -p "require('./package.json').version")"
+          tag="${GITHUB_REF_NAME#v}"
+          if [ "$pkg" != "$tag" ]; then
+            echo "版本不一致:package.json=$pkg tag=$tag" >&2
+            exit 1
+          fi
+
+      # 无构建步骤:发布的是 .ts 源码,pi 侧直接加载。
+      # trusted publisher 已授权 “publish directly”，所以直接发布，无人工 approve。
+      - name: Publish
+        run: npm publish --provenance

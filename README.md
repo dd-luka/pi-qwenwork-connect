@@ -57,7 +57,7 @@ pi 和 pi-web 共用同一套扩展，推荐官方入口（后续可同页更新
 ## 开发
 
 ```bash
-npm install && npm test   # 43 项自检，假网关，不碰真账号
+npm install && npm test   # 44 项自检，假网关，不碰真账号
 ```
 
 ## 致谢
