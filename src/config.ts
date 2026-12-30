@@ -151,6 +151,10 @@ export const CONFIG = {
   get debug() {
     return setting("QWENWORK_DEBUG", "debug") === "1";
   },
+  /** 会话标题同步到千问办公（涉隐私，默认关；开启后仅上报跑过推理的会话名） */
+  get titleSync() {
+    return setting("QWENWORK_TITLE_SYNC", "titleSync") === "1";
+  },
 };
 
 export function log(...args: unknown[]): void {

@@ -278,6 +278,11 @@ export function t2CacheStats(): { sessions: number; identity: string | null } {
   return { sessions: cache.size, identity: lastIdentity };
 }
 
+/** 该会话是否开过桌面会话（=服务端已有计费身份，标题同步的隐私闸门） */
+export function hasT2(sessionId?: string): boolean {
+  return cache.has(normalizeDesktopSessionUuid(sessionId));
+}
+
 export interface TurnTransportContext {
   requestId: string;
   traceId: string;

@@ -10,13 +10,36 @@ import { CONFIG, PROVIDER_ID, log } from "./src/config.ts";
 import { resetDefaults, setPat, setValue, snapshot, settingsFilePath } from "./src/settings.ts";
 import { SettingsPanel } from "./src/settings-tui.ts";
 import { QwenError, parseRateLimit, redact } from "./src/http.ts";
-import { acquireT2, beginTurn, clearT2Cache, drainTurnRequestIds, normalizeDesktopSessionUuid, t2CacheStats } from "./src/maas.ts";
+import { acquireT2, beginTurn, clearT2Cache, drainTurnRequestIds, hasT2, normalizeDesktopSessionUuid, t2CacheStats } from "./src/maas.ts";
 import { exchangePat, loginWithDeviceCode, refreshT1 } from "./src/auth.ts";
 import { hintFirstRun } from "./src/first-run.ts";
 import { fetchBalance } from "./src/balance.ts";
 import { TURN_POLL_OFFSETS_MS, composeBalanceStatus, fetchTurnCredits } from "./src/billing.ts";
+import { syncSessionTitle } from "./src/titlesync.ts";
 import { streamQwenwork } from "./src/stream.ts";
 import type { ExtensionAPI, ExtensionContext } from "./src/types.ts";
+
+/**
+ * 上报用的会话标题：/name 显式命名优先，否则回落首条用户消息——
+ * pi/pi-web 界面显示的正是这个回落标题，getSessionName 只有 /name 过才有值。
+ */
+export function sessionTitleOf(sm: unknown): string | undefined {
+  const mgr = sm as { getSessionName?(): string | undefined; getEntries?(): unknown[] } | undefined;
+  const name = mgr?.getSessionName?.();
+  if (name !== undefined && name !== "") return name;
+  for (const raw of mgr?.getEntries?.() ?? []) {
+    const entry = raw as { type?: string; message?: { role?: string; content?: unknown } };
+    if (entry?.type !== "message" || entry.message?.role !== "user") continue;
+    const c = entry.message.content;
+    const text = typeof c === "string"
+      ? c
+      : Array.isArray(c)
+        ? c.map((b) => ((b as { type?: string })?.type === "text" ? String((b as { text?: unknown }).text ?? "") : "")).join(" ")
+        : "";
+    if (text.trim() !== "") return text.trim();
+  }
+  return undefined;
+}
 
 async function readT1(ctx: { modelRegistry?: unknown }): Promise<string> {
   const registry = ctx.modelRegistry as { getApiKeyForProvider?(p: string): Promise<string | undefined> };
@@ -377,17 +400,30 @@ export default function activate(pi: ExtensionAPI, deps: ActivateDeps = {}): voi
       })
       .catch((error) => log("billing", describeError(error)));
   };
+  // 标题同步（默认关）：只传跑过推理的会话；改名事件 + 轮次结束补报，同名去重在 titlesync 里
+  const syncTitle = (ctx: ExtensionContext): void => {
+    if (!CONFIG.titleSync) return;
+    const sid = sessionIdOf(ctx);
+    if (!hasT2(sid)) return;
+    const name = sessionTitleOf(ctx.sessionManager);
+    if (name === undefined || name === "") return;
+    readT1(ctx)
+      .then((token) => syncSessionTitle({ token, sessionUuid: normalizeDesktopSessionUuid(sid), name }))
+      .catch((error) => log("titlesync", describeError(error)));
+  };
   pi.on?.("session_start", (_data: unknown, ctx: ExtensionContext) => refreshBalance(ctx));
   pi.on?.("before_agent_start", (_data: unknown, ctx: ExtensionContext) => {
     if ((ctx.model as { provider?: string } | undefined)?.provider !== PROVIDER_ID) return;
     beginTurn(sessionIdOf(ctx));
   });
   pi.on?.("model_select", (_data: unknown, ctx: ExtensionContext) => refreshBalance(ctx));
+  pi.on?.("session_info_changed", (_data: unknown, ctx: ExtensionContext) => syncTitle(ctx));
   pi.on?.("agent_settled", (_data: unknown, ctx: ExtensionContext) => {
     if ((ctx.model as { provider?: string } | undefined)?.provider !== PROVIDER_ID) return;
     const sid = sessionIdOf(ctx);
     const settledAt = now();
     setTimer(() => refreshBalance(ctx), 5_000);
     watchTurnCredits(ctx, sid, settledAt);
+    syncTitle(ctx);
   });
 }

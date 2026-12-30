@@ -18,13 +18,14 @@ import { streamQwenwork } from "../src/stream.ts";
 import { friendlyError } from "../src/stream.ts";
 import { fetchBalance, parseBalance } from "../src/balance.ts";
 import { composeBalanceStatus, fetchTurnCredits } from "../src/billing.ts";
+import { normalizeTitle, syncSessionTitle } from "../src/titlesync.ts";
 import { resetDefaults, setPat, setValue, snapshot } from "../src/settings.ts";
 import type { FetchLike } from "../src/types.ts";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import activate from "../index.ts";
+import activate, { sessionTitleOf } from "../index.ts";
 
 // 自检绝不写进真机的目录缓存（catalog.ts 每次现读这个变量）
 process.env.QWENWORK_CACHE_FILE = join(tmpdir(), `qwenwork-selftest-${process.pid}.json`);
@@ -1322,6 +1323,80 @@ test("web card：首帧渲染 + update(整 card) 不炸（回归：曾把 next �
   } finally {
     if (savedDoc === undefined) delete (globalThis as Record<string, unknown>).document; else (globalThis as Record<string, unknown>).document = savedDoc;
   }
+});
+
+test("标题规范化：控制字符、空白折叠、50 码点截断", () => {
+  assert.equal(normalizeTitle("a\u0001b  \nc"), "a b c");
+  assert.equal(normalizeTitle("   "), "");
+  assert.equal(Array.from(normalizeTitle("汉".repeat(80))).length, 50);
+});
+
+test("标题同步：首报 report → 同名去重 → 改名走 PATCH → PATCH 404 回落重报", async () => {
+  const calls: Array<{ method: string; body?: unknown }> = [];
+  let patchStatus = 200;
+  const fetchImpl: FetchLike = (url, init) => {
+    const method = String(init?.method ?? "GET");
+    calls.push({ method, body: init?.body === undefined ? undefined : JSON.parse(String(init.body)) });
+    if (method === "POST") return Promise.resolve(new Response("{}", { status: 200 }));
+    return patchStatus === 200 ? Promise.resolve(jsonResponse({ id: "u-flow" })) : Promise.resolve(new Response("", { status: patchStatus }));
+  };
+  const base = { token: "T1", sessionUuid: "u-flow", fetchImpl };
+  assert.equal(await syncSessionTitle({ ...base, name: "第一轮" }), true);
+  assert.deepEqual(calls.map((c) => c.method), ["POST"]); // 未注册过 → 直接 report
+  assert.equal((calls[0]!.body as { session_name: string }).session_name, "第一轮");
+  const afterFirst = calls.length;
+  assert.equal(await syncSessionTitle({ ...base, name: "第一轮" }), true, "同名应短路");
+  assert.equal(calls.length, afterFirst, "同名不该发请求");
+  assert.equal(await syncSessionTitle({ ...base, name: "改名" }), true);
+  assert.deepEqual(calls.slice(afterFirst).map((c) => c.method), ["PATCH"]); // 已注册 → PATCH
+  patchStatus = 404;
+  assert.equal(await syncSessionTitle({ ...base, name: "再改" }), true);
+  assert.deepEqual(calls.slice(afterFirst + 1).map((c) => c.method), ["PATCH", "POST"]);
+});
+
+test("标题同步：report 409 → GET 取真实 created_at → 重报", async () => {
+  const calls: string[] = [];
+  const fetchImpl: FetchLike = (url, init) => {
+    const method = String(init?.method ?? "GET");
+    calls.push(method);
+    if (method === "POST") {
+      const body = JSON.parse(String(init?.body)) as { created_at: string };
+      return Promise.resolve(
+        body.created_at === "2026-01-01T00:00:00Z" ? jsonResponse({}) : new Response("", { status: 409 }),
+      );
+    }
+    return Promise.resolve(jsonResponse({ id: "u-409", created_at: "2026-01-01T00:00:00Z" }));
+  };
+  assert.equal(await syncSessionTitle({ token: "T1", sessionUuid: "u-409", name: "冲突名", fetchImpl }), true);
+  assert.deepEqual(calls, ["POST", "GET", "POST"]);
+});
+
+test("标题同步：未 /name 时回落首条用户消息（界面显示的同源）", () => {
+  const blocks = { type: "message", message: { role: "user", content: [{ type: "text", text: "你是谁，什么时候发布的" }, { type: "image" }] } };
+  const sm = { getSessionName: () => undefined, getEntries: () => [{ type: "model_change" }, blocks] } as never;
+  assert.equal(sessionTitleOf(sm), "你是谁，什么时候发布的");
+  assert.equal(sessionTitleOf({ getSessionName: () => "显式名", getEntries: () => [blocks] } as never), "显式名");
+  assert.equal(sessionTitleOf({ getSessionName: () => undefined, getEntries: () => [] } as never), undefined);
+});
+
+test("标题同步开关：关闭时不取密钥不发请求", async () => {
+  const events: Array<[string, (d: unknown, c: unknown) => void]> = [];
+  activate({
+    registerProvider: () => {},
+    registerCommand: () => {},
+    on: (event: string, fn: (d: unknown, c: unknown) => void) => void events.push([event, fn]),
+  } as never);
+  let keyTouched = false;
+  const ctx = {
+    model: { provider: "qwenwork" },
+    ui: {},
+    sessionManager: { getSessionId: () => "s-off", getSessionName: () => "标题" },
+    modelRegistry: { getApiKeyForProvider: async () => void (keyTouched = true) },
+  };
+  overrideConfig("titleSync", null); // 默认关
+  for (const [event, fn] of events) if (event === "session_info_changed") fn(undefined, ctx);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(keyTouched, false, "开关关闭时不该取密钥");
 });
 
 for (const [name, fn] of checks) {

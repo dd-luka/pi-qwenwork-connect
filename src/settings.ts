@@ -36,6 +36,7 @@ export const FIELDS: FieldMeta[] = [
   { key: "loginTimeoutMs", label: "设备码整体等待", group: "凭据", type: "int", unit: "ms", defaultValue: 300_000, min: 10_000, max: 900_000, advanced: true, envVar: "QWENWORK_LOGIN_TIMEOUT_MS" },
   { key: "loginPollIntervalMs", label: "设备码轮询间隔", group: "凭据", type: "int", unit: "ms", defaultValue: 2_000, min: 500, max: 60_000, advanced: true, envVar: "QWENWORK_LOGIN_POLL_MS" },
   { key: "debug", label: "诊断日志（stderr）", group: "调试", type: "bool", defaultValue: false, envVar: "QWENWORK_DEBUG" },
+  { key: "titleSync", label: "同步会话标题到千问办公", group: "隐私", type: "bool", defaultValue: false, envVar: "QWENWORK_TITLE_SYNC", hint: "开启后，跑过推理的会话标题（未 /name 命名时为首条消息，同界面显示）会上传到 qwenwork.cn（账单/会话列表显示用）；纯本地会话不会上报" },
 ];
 
 export function settingsFilePath(): string {

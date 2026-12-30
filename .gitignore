@@ -3,5 +3,6 @@ __pycache__/
 *.pyc
 *.log
 .qwenwork-cache.json
+bench/
 .DS_Store
 docs/

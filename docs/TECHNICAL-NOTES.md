@@ -16,6 +16,7 @@
 - **计费状态栏**（`src/balance.ts` / `src/billing.ts`）：`usage.cost` 是倍率估算（基准 x1 = 输入 200 / 输出 800 / 缓存读 4 积分每百万 token）；真实扣费按轮账本 `details`，靠 `x-mm-client-request-id`（= turnId）归集，轮次结束后 5s→30s→60s→120s 有界重试，只查未结算 id，并发 4，401/403/429 暂停该会话 60s 不丢 id。
 - **模型目录**（`src/catalog.ts`）：`/api/desktop/chat-modes` → pi 模型表；倍率 0 显示「限免」；思考档映射取目录自带 `thinking_policy.levels`。
 - **设置页**（`src/settings.ts` + `web/config.js` + `src/settings-tui.ts`）：`/qwenwork config` 打开 `ctx.ui.custom`，同步段发 `pi-web/v1/claim-ui { placement:"panel" }`，pi-web 画成右侧面板 tab（ADR 0008 命令卡），卡片失败自动落 TUI 兜底；数据层与写盘在 `settings.ts`，快照不带 PAT 明文。
+- **会话标题同步**（`src/titlesync.ts`，默认关）：开启 `titleSync` 后把会话名同步到千问办公（服务端账单/会话列表展示用），**只传标题不传推理内容**；隐私闸门 `hasT2` 限定只上报跑过推理的会话。钩子：`session_info_changed`（/name 改名）+ `agent_settled`（兕底首报，未命名回落首条用户消息）。协议：首报 `POST /api/desktop-sessions/report {session_id, session_name, created_at, updated_at}`，409 = 服务端已有该会话 → `GET /api/chat-sessions/{uuid}` 取真实 `created_at` 重报；已注册后改名 `PATCH /api/chat-sessions/{uuid} {name}`，404 回落重报。标题规范化：控制字符→空格、空白折叠、截 50 码点（服务端上限）；进程内同名去重 + 每会话串行队列，失败静默进 debug 日志。
 
 ## 二、配置指南
 
@@ -36,6 +37,7 @@
 | `rateLimitMaxRetries` | `QWENWORK_RATE_LIMIT_RETRIES` | 3 | ✓ | 429 重试次数，0=关 |
 | `rateLimitMaxWaitMs` | `QWENWORK_RATE_LIMIT_MAX_WAIT_MS` | 60000 | ✓ | 单次退避封顶 |
 | `debug` | `QWENWORK_DEBUG` | 关 | ✓ | stderr 脱敏诊断日志 |
+| `titleSync` | `QWENWORK_TITLE_SYNC` | 关 | ✓ | 会话标题同步到千问办公；仅上报跑过推理的会话，只传标题 |
 | — | `QWENWORK_CACHE_FILE` | `<agent>/qwenwork-catalog.json` | ✗ | 目录落盘位置，仅测试隔离用 |
 
 站点常量（clientId、appVersion 三元组、端点表）固定伪装官方 Windows 客户端，写死在 `src/config.ts` 的 `SITE` / `PATHS`，不开放配置。测试注入缝：`overrideConfig(key, value|null)` 钉住任一 CONFIG 键（selftest 在用）。
